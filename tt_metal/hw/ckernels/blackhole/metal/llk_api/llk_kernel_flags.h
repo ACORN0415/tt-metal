@@ -20,3 +20,14 @@
 // The chunk gated delta rule kernels, by the 32-CB, HiFi4, fp32 DEST match of llk_kernel_formats.h; use after the JIT
 // descriptors (chlkc_descriptors.h).
 #define LLK_SIZE_MODE_GDN (::ckernel::llk_32cb_hifi4_fp32(unpack_src_format, MATH_FIDELITY, DST_ACCUM_MODE))
+// LLK_COPY_KERNEL_HINT: 1 in a program the unary factory marks as a copy: identity and bitcast, plus hardswish,
+// logsigmoid and lgamma, whose kernels do math and only lose speed with it; llk_copy_kernel.h adds the DEST mode
+// and CB format conditions.
+#ifndef LLK_COPY_KERNEL_HINT
+#define LLK_COPY_KERNEL_HINT 0
+#endif
+// A kernel with a 32-bit DEST and an Int32 or UInt32 CB. unpack_src_format lists every CB, and the control CBs of the
+// unary work queue are UInt32, so a Float32 kernel on that path reads true: it keeps main's unpack, losing only the early poll.
+#define LLK_U2D_INT_KERNEL (DST_ACCUM_MODE && ::ckernel::llk_int32_cbs(unpack_src_format))
+// main's unpack-to-DEST handshake (the math RISC takes its own MATH_DONE post back), for every kernel
+#define LLK_U2D_MAIN_HANDSHAKE true
