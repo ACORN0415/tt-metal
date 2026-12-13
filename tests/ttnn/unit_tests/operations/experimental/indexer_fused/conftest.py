@@ -137,8 +137,6 @@ class _FabricMeshCache:
             fabric,
             ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
             ttnn.FabricManagerMode.DEFAULT,
             router_config(payload),
         )

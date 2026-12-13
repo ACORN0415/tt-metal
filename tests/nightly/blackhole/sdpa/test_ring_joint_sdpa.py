@@ -627,8 +627,6 @@ def open_ring_joint_sdpa_runtime(
             fabric_config,
             ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
             ttnn.FabricManagerMode.DEFAULT,
         )
 
@@ -9082,8 +9080,6 @@ def run_ring_joint_sdpa_cross(
         fabric_config,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
     )
 
