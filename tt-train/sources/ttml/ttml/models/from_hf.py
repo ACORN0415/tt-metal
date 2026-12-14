@@ -279,15 +279,11 @@ def from_hf(
         base = _sharded(architecture, spec.config, fsdp)
         loaded = _load_into_shards(base, architecture.layout(spec.config, base.parameters()), hf_dir)
     else:
-<<<<<<< HEAD
-        loaded = hf_format.load(base, hf_dir, spec=architecture.layout(spec.config, base.parameters()))
-=======
         base = architecture.model(spec.config)
         if architecture.load is not None:
             loaded = architecture.load(base, hf_dir, spec.config)
         else:
-            loaded = load_hf(base, architecture.layout(spec.config, base.parameters()), hf_dir)
->>>>>>> e81791479be ([tt-train] ttml.training: FSDP for full fine-tuning; export a tt checkpoint to HF on the host)
+            loaded = hf_format.load(base, hf_dir, spec=architecture.layout(spec.config, base.parameters()))
     if loaded.left_at_init:
         names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
         raise RuntimeError(

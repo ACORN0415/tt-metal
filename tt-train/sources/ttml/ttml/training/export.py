@@ -9,8 +9,8 @@ too with ``resume_state``. ``export_training_checkpoint(checkpoint, out_dir)`` w
 directory an ``hf`` checkpoint of the same step holds, file for file. The state's header records the model the run
 trained (``resume_identity``): the export builds that model's provider again with no device (the plug-ins loaded),
 which finds the HuggingFace checkpoint the run started from, whose config and tokenizer files it copies, and the layout
-its weights are written by. (The per-model ``export_hf_checkpoint(ckpt_dir, config, out_dir)`` of ``ttml.models.llama``
-and the others is the lower level: any trainer's dcp state, given the model's config.)
+its weights are written by. (``ttml.distributed_checkpointing.formats.hf.export_from_checkpoint(ckpt_dir, config,
+out_dir)`` is the lower level: any trainer's dcp state, given the model's config.)
 
     python -m ttml.training.export runs/full/ckpt-step-100 exported/model [--plugin my_bringup.ttml_plugin]
 
@@ -68,7 +68,7 @@ def export_training_checkpoint(
             form.
     """
     import ttml.distributed_checkpointing as dcp
-    from ttml.export import export_hf_from_checkpoint
+    from ttml.distributed_checkpointing.formats import hf
 
     state = Path(checkpoint) / STATE_DIR
     if not dcp.is_complete(str(state)):
@@ -96,8 +96,13 @@ def export_training_checkpoint(
         for key, entry in dcp.read_index(str(state)).entries.items()
         if key.startswith("model/") and entry.role == "param"
     ]
-    return export_hf_from_checkpoint(
-        state, provider.hf_layout(names), out_dir, provider.hf_source_dir, max_shard_size, dtype
+    return hf.export_from_checkpoint(
+        state,
+        provider.hf_layout(names),
+        out_dir,
+        hf_source_dir=provider.hf_source_dir,
+        max_shard_size=max_shard_size,
+        dtype=dtype,
     )
 
 
