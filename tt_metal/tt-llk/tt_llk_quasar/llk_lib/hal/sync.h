@@ -77,6 +77,70 @@ enum class Semaphore : std::uint8_t
 };
 
 /**
+ * @brief Select instruction classes blocked by a wait gate (STALLWAIT / SEMWAIT).
+ *
+ * Combine flags with `|`. Use @ref All for a full-thread stall (including NOP and HALT); OR-ing
+ * the eight unit flags stalls each execution unit without stalling NOP or HALT.
+ */
+enum class StallTarget : std::uint16_t
+{
+    Tdma   = 1u << 0, ///< Superset: stalls Pack, Unpack, Scalar, Xsearch, and TDMA ops.
+    Sync   = 1u << 1, ///< Sync unit ops (ATGETM, ATRELM, SEMINIT, SEMPOST, SEMGET).
+    Pack   = 1u << 2, ///< Packer ops.
+    Unpack = 1u << 3, ///< Unpacker ops.
+    Scalar = 1u << 5, ///< Scalar / ThCon ops (GPR ALU, loads/stores, L1 atomics).
+    Fpu    = 1u << 6, ///< Matrix (FPU) and instruction-issue ops.
+    Cfg    = 1u << 7, ///< Configuration unit ops (RMWCIB, WRCFG, RDCFG, CFGSHIFTMASK).
+    Sfpu   = 1u << 8, ///< Vector (SFPU) ops.
+    All    = 0x1ffu   ///< Full-thread stall.
+};
+
+inline constexpr StallTarget operator|(const StallTarget lhs, const StallTarget rhs)
+{
+    return static_cast<StallTarget>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
+}
+
+/**
+ * @brief Select STALLWAIT completion conditions.
+ *
+ * Up to three conditions may be passed to @ref wait::stall; all selected conditions must hold
+ * simultaneously.
+ */
+enum class StallCondition : std::uint8_t
+{
+    AllTdmaIdle          = 0, ///< Drains Scalar, Unpack0..2, and Pack0..1 in one instruction; cannot be combined.
+    ScalarIdle           = 1,
+    Unpacker0Idle        = 2,
+    Unpacker1Idle        = 4,
+    Unpacker2Idle        = 6,
+    Packer0Idle          = 8,
+    Packer1Idle          = 10,
+    FpuIdle              = 12,
+    SrcACleared          = 13,
+    SrcBCleared          = 14,
+    UnpackToSrcSReady    = 15,
+    PackSrcSReady        = 16,
+    SrcAValid            = 17,
+    SrcBValid            = 18,
+    SfpuToSrcSReady      = 19,
+    RiscvAccessProcessed = 21,
+    SfpuIdle             = 22,
+    CfgIdle              = 23
+};
+
+/** @brief Select the SEMWAIT predicates that keep the wait active. */
+enum class SemaphoreCondition : std::uint8_t
+{
+    WhileZero    = 1u << 0,
+    WhileMaximum = 1u << 1
+};
+
+inline constexpr SemaphoreCondition operator|(const SemaphoreCondition lhs, const SemaphoreCondition rhs)
+{
+    return static_cast<SemaphoreCondition>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
+}
+
+/**
  * @brief Select which RISC MMIO <-> Tensix resource classes TTSync tracks for the calling TRISC.
  *
  * @note GPR-only tracking is omitted because a stalled GPR access can strand untracked shadow CFG writes.
@@ -199,6 +263,46 @@ constexpr bool is_valid(const Mutex mutex)
 constexpr bool is_valid(const Semaphore semaphore)
 {
     return hal::to_underlying(semaphore) < SemaphoreCount;
+}
+
+constexpr bool is_valid(const StallTarget targets)
+{
+    const std::uint32_t raw = hal::to_underlying(targets);
+    return raw == hal::to_underlying(StallTarget::All) || (raw != 0u && raw <= hal::to_underlying(StallTarget::All) && (raw & (1u << 4)) == 0u);
+}
+
+constexpr bool is_valid(const StallCondition condition)
+{
+    switch (condition)
+    {
+        case StallCondition::AllTdmaIdle:
+        case StallCondition::ScalarIdle:
+        case StallCondition::Unpacker0Idle:
+        case StallCondition::Unpacker1Idle:
+        case StallCondition::Unpacker2Idle:
+        case StallCondition::Packer0Idle:
+        case StallCondition::Packer1Idle:
+        case StallCondition::FpuIdle:
+        case StallCondition::SrcACleared:
+        case StallCondition::SrcBCleared:
+        case StallCondition::UnpackToSrcSReady:
+        case StallCondition::PackSrcSReady:
+        case StallCondition::SrcAValid:
+        case StallCondition::SrcBValid:
+        case StallCondition::SfpuToSrcSReady:
+        case StallCondition::RiscvAccessProcessed:
+        case StallCondition::SfpuIdle:
+        case StallCondition::CfgIdle:
+            return true;
+        default:
+            return false;
+    }
+}
+
+constexpr bool is_valid(const SemaphoreCondition conditions)
+{
+    const std::uint32_t raw = hal::to_underlying(conditions);
+    return raw != 0u && raw <= 0x3u;
 }
 
 constexpr bool is_valid(const Track tracks)
@@ -432,8 +536,66 @@ inline __attribute__((always_inline)) void memory()
 
 } // namespace fence
 
+/**
+ * @brief Tensix wait-gate barriers and RISC-blocking drains.
+ *
+ * @ref stall and @ref semaphore return immediately to the RISC and gate only subsequent Tensix
+ * instructions (include @ref StallTarget::Sync to order non-wait Sync ops behind a wait).
+ * @ref thread_idle, @ref mop_expander_idle, and @ref unit_idle block the calling RISC itself.
+ */
 namespace wait
 {
+
+/** @brief Encode STALLWAIT for up to three completion conditions without issuing it. */
+template <StallTarget Targets, StallCondition First, StallCondition... Others>
+inline constexpr hal::Operation stall_operation()
+{
+    static_assert(detail::is_valid(Targets), "Quasar STALLWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
+    static_assert(sizeof...(Others) <= 2u, "Quasar STALLWAIT accepts at most three wait conditions");
+    static_assert(detail::is_valid(First) && (detail::is_valid(Others) && ...), "Quasar STALLWAIT condition must be an implemented condition");
+    static_assert(
+        sizeof...(Others) == 0u || (First != StallCondition::AllTdmaIdle && ((Others != StallCondition::AllTdmaIdle) && ...)),
+        "StallCondition::AllTdmaIdle cannot be combined with other conditions");
+    constexpr std::uint32_t slots[3u + sizeof...(Others)] = {hal::to_underlying(First), hal::to_underlying(Others)...};
+    return hal::detail::make_operation(TT_OP_STALLWAIT(hal::to_underlying(Targets), slots[2], slots[1], slots[0]));
+}
+
+/**
+ * @brief Install a STALLWAIT in the current thread's wait gate for up to three conditions.
+ *
+ * @note Releases only when all selected conditions hold simultaneously; do not combine
+ *       contradictory source-bank predicates (e.g. SrcACleared with SrcAValid).
+ * @note With TTSync tracking enabled, a RISC MMIO CFG/GPR write can deadlock behind a Sync/barrier
+ *       op stalled by RiscvAccessProcessed; avoid MMIO writes while that wait may be pending, use
+ *       CfgIdle for Tensix-written CFG, or call @ref ttsync::set_tracking<Track::None>().
+ */
+template <StallTarget Targets, StallCondition First, StallCondition... Others>
+inline __attribute__((always_inline)) void stall()
+{
+    hal::detail::run_immediate<stall_operation<Targets, First, Others...>()>();
+}
+
+/** @brief Encode SEMWAIT for same-bank compile-time-selected semaphores without issuing it. */
+template <StallTarget Targets, SemaphoreCondition Conditions, Semaphore First, Semaphore... Others>
+inline constexpr hal::Operation semaphore_operation()
+{
+    static_assert(detail::is_valid(Targets), "Quasar SEMWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
+    static_assert(detail::is_valid(Conditions), "SEMWAIT requires WhileZero, WhileMaximum, or both");
+    constexpr auto sel = detail::semaphore_selection<First, Others...>();
+    return hal::detail::make_operation(TT_OP_SEMWAIT(hal::to_underlying(Targets), hal::to_underlying(Conditions), sel.bank, sel.mask));
+}
+
+/**
+ * @brief Install a SEMWAIT in the current thread's wait gate for same-bank semaphores.
+ *
+ * @note Stays active while any selected semaphore satisfies @p Conditions. Initialize every
+ *       selected semaphore with @ref semaphore::init before waiting.
+ */
+template <StallTarget Targets, SemaphoreCondition Conditions, Semaphore First, Semaphore... Others>
+inline __attribute__((always_inline)) void semaphore()
+{
+    hal::detail::run_immediate<semaphore_operation<Targets, Conditions, First, Others...>()>();
+}
 
 /**
  * @brief Block the issuing TRISC until its Tensix thread has no instruction in flight (PC buffer).
