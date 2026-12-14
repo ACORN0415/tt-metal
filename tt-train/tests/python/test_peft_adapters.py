@@ -20,7 +20,7 @@ import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import build_causal_mask
-from ttml.models.hf_layout import HfTensor, HfTensors
+from ttml.distributed_checkpointing.formats.hf import HfTensor, HfTensors
 from ttml.models.peft import (
     LoraLayer,
     adapter_config,

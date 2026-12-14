@@ -21,7 +21,8 @@ transposed Conv1D weights) can't hold an adapter.
 The adapter is written from canonical arrays (``ttml.distributed_checkpointing.canonical_parameters``) and read back
 through ``assign_canonical``, so a TP model writes the adapter a single-device one does. ``export_peft_from_checkpoint``
 writes it from a dcp checkpoint on the host, with no device. Both check that ``B``'s row order, as the fused layer
-declares it to dcp, is the one the HF layout cuts it by (``ttml.models.hf_layout.check_fused_layout``).
+declares it to dcp, is the one the HF layout cuts it by
+(``ttml.distributed_checkpointing.formats.hf.check_fused_layout``).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from .hf_layout import HfTensors, check_fused_layout
+from ttml.distributed_checkpointing.formats.hf import HfTensors, check_fused_layout
 
 PEFT_PREFIX = "base_model.model."
 ADAPTER_CONFIG_NAME = "adapter_config.json"
