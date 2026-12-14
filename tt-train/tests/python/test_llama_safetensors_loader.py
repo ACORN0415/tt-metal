@@ -42,12 +42,12 @@ from ttml.models.llama import (
     Llama,
     LlamaConfig,
     LlamaRopeScalingConfig,
+    hf_format as llama_hf_format,
     hf_layout,
     hf_spec,
     load_from_safetensors,
-    safetensors_loader,
 )
-from ttml.models.llama.safetensors_loader import (
+from ttml.models.llama.hf_format import (
     _TIED_NAMES,
     _canonical,
     _check_coverage,
@@ -681,7 +681,7 @@ class TestMatchesHuggingFace:
 
     def test_sees_q_and_k_left_in_hf_row_order(self, tmp_path, monkeypatch, expect_error):
         """The end-to-end oracle shares this bug with the loader, so only HF can see it."""
-        monkeypatch.setattr(safetensors_loader, "unpermute_proj_rows", lambda rows, n_heads: rows)
+        monkeypatch.setattr(llama_hf_format, "unpermute_proj_rows", lambda rows, n_heads: rows)
         with expect_error(AssertionError, "logits vs HF: ulp="):
             assert_logits_match_hf(tmp_path, tied=False)
 

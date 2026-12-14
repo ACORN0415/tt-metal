@@ -444,7 +444,7 @@ class Llama(AbstractModuleBase):
         return hf_spec(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
-from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors, patch_hf_config
+from .hf_format import hf_layout, hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [
