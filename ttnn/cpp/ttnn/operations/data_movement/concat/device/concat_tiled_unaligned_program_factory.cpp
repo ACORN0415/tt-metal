@@ -4,6 +4,9 @@
 
 #include "concat_tiled_unaligned_program_factory.hpp"
 
+#include <cstdlib>
+#include <string_view>
+
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -183,6 +186,91 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
     const CoreRangeSet available_grid = operation_attributes.sub_core_grids.value_or(default_grid);
     auto [ncores, all_cores, core_range, core_range_cliff, nbands_per_core, nbands_per_core_cliff] =
         ttnn::split_blocks_for_tilize(available_grid, g.num_bands);
+
+    // Face-aligned fast path: when every input's logical width is a multiple of the 16-column face width, each
+    // 16-column half of an output tile is one half of one input tile, so tiles are assembled by NoC-reading whole
+    // 16x16 faces into place (no untilize/retilize, no per-row memmove).  ttsim, 20 cores, 80x80 [16,16,16] bf16:
+    // see bench notes.  TT_CONCAT_FACE_PATH=0 forces the untilize/retilize path (A/B).
+    {
+        constexpr uint32_t FACE = 16;
+        bool face_aligned = true;
+        for (uint32_t i = 0; i < num_tensors; ++i) {
+            face_aligned &= (g.in_w_bytes[i] / g.element_size) % FACE == 0;
+        }
+        const char* env = std::getenv("TT_CONCAT_FACE_PATH");
+        if (env != nullptr && std::string_view(env) == "0") {
+            face_aligned = false;
+        }
+        if (face_aligned) {
+            const uint32_t face_bytes = FACE * FACE * g.element_size;
+            // half_map: for every 16-column half of the output band, its source (tensor, tile, half) or zero.
+            std::vector<uint32_t> half_map(2 * g.out_wt, 0xFFFFFFFFu);
+            uint32_t out_half = 0;
+            for (uint32_t i = 0; i < num_tensors; ++i) {
+                const uint32_t halves = (g.in_w_bytes[i] / g.element_size) / FACE;
+                for (uint32_t k = 0; k < halves; ++k) {
+                    TT_FATAL(k / 2 < (1u << 15) && i < (1u << 16), "concat face path: index overflow");
+                    half_map[out_half++] = (i << 16) | ((k / 2) << 1) | (k % 2);
+                }
+            }
+            constexpr uint32_t cb_face = tt::CBIndex::c_16;
+            ProgramDescriptor fdesc;
+            fdesc.cbs.push_back(CBDescriptor{
+                .total_size = 2 * g.out_wt * tile_bytes,  // exactly two bands (see reader)
+                .core_ranges = all_cores,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = static_cast<uint8_t>(cb_face),
+                    .data_format = df,
+                    .page_size = tile_bytes,
+                }}},
+            });
+            KernelDescriptor rd;
+            {
+                KernelDescriptor::CompileTimeArgs ct = {cb_face, num_tensors, g.out_wt, face_bytes};
+                for (const auto& t : input_tensors) {
+                    TensorAccessorArgs(t.mesh_tensor()).append_to(ct);
+                }
+                rd.kernel_source =
+                    "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/reader_concat_tiled_face.cpp";
+                rd.source_type = KernelDescriptor::SourceType::FILE_PATH;
+                rd.core_ranges = all_cores;
+                rd.compile_time_args = std::move(ct);
+                rd.config = ReaderConfigDescriptor{};
+            }
+            KernelDescriptor wr;
+            {
+                KernelDescriptor::CompileTimeArgs ct = {cb_face, g.out_wt};
+                TensorAccessorArgs(output.mesh_tensor()).append_to(ct);
+                wr.kernel_source =
+                    "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/writer_concat_tiled_face.cpp";
+                wr.source_type = KernelDescriptor::SourceType::FILE_PATH;
+                wr.core_ranges = all_cores;
+                wr.compile_time_args = std::move(ct);
+                wr.config = WriterConfigDescriptor{};
+            }
+            const bool cliff = !core_range_cliff.empty();
+            const auto fcores = corerange_to_cores(all_cores);
+            uint32_t start = 0;
+            for (uint32_t c = 0; c < ncores; ++c) {
+                const uint32_t nb = (cliff && c == ncores - 1) ? nbands_per_core_cliff : nbands_per_core;
+                KernelDescriptor::RTArgList ra;
+                ra.push_back(nb);
+                ra.push_back(start);
+                for (const auto& t : input_tensors) {
+                    ra.push_back(t.mesh_tensor());
+                }
+                ra.append(g.in_wt);
+                ra.append(half_map);
+                rd.emplace_runtime_args(fcores[c], ra);
+                wr.emplace_runtime_args(fcores[c], {output.mesh_tensor(), nb, start});
+                start += nb;
+            }
+            TT_FATAL(start == g.num_bands, "Band split covered {} of {} bands", start, g.num_bands);
+            fdesc.kernels.push_back(std::move(rd));
+            fdesc.kernels.push_back(std::move(wr));
+            return fdesc;
+        }
+    }
 
     constexpr uint32_t cb_in = tt::CBIndex::c_0;    // tiled input bands, all tensors sequentially
     constexpr uint32_t cb_rm = tt::CBIndex::c_1;    // untilized 32x32 blocks, one page per input tile
