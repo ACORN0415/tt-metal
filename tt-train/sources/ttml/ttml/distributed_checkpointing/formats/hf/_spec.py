@@ -360,11 +360,13 @@ class HfSpec:
 
 
 class HfSpecProvider(Protocol):
-    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
+    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
 
 
 class HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]: ...
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
+        ...
 
 
 HfSpecLike = (
