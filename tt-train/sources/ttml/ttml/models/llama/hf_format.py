@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 
@@ -36,7 +36,7 @@ _TIED_NAMES = ("Llama/fc/weight", "Llama/tok_emb/weight")
 def _canonical(name: str) -> str:
     stripped = name.removeprefix("model.")
     stripped = _NAME_ALIASES.get(stripped, stripped)
-    return stripped if stripped == "lm_head.weight" else f"model.{stripped}"
+    return stripped if stripped.startswith("lm_head.") else f"model.{stripped}"
 
 
 def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> dict[str, HfTensors]:
@@ -158,28 +158,12 @@ def _check_coverage(
     raise RuntimeError(f"the loader and this Llama disagree about its parameters:{detail}\n" + "\n".join(hints))
 
 
-def _check_sources(layout: Mapping[str, HfTensors], checkpoint: HfCheckpoint) -> None:
-    """Raise with a Llama-specific hint if the checkpoint is missing a source tensor."""
-    names = checkpoint.names
-    missing = {param: [t.name for t in held.tensors if t.name not in names] for param, held in layout.items()}
-    missing = {param: sources for param, sources in missing.items() if sources}
-    if missing:
-        detail = "".join(
-            f"\n  {param}: the checkpoint has no {', '.join(sources)}" for param, sources in missing.items()
-        )
-        hint = ""
-        if "model.embed_tokens.weight" in names and all(s == ["lm_head.weight"] for s in missing.values()):
-            hint = "\nA tied checkpoint ships no lm_head.weight; load it with weight_tying=Enabled."
-        raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
-
-
 def _prepare_load(
     checkpoint: HfCheckpoint,
     parameter_names: set[str],
     layout: Mapping[str, HfTensors],
 ) -> None:
     _check_coverage(parameter_names, layout, checkpoint.names)
-    _check_sources(layout, checkpoint)
 
 
 def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
@@ -229,3 +213,11 @@ def load_from_safetensors(model: Llama, safetensors_path: str | os.PathLike) -> 
     from ttml.distributed_checkpointing.formats import hf as hf_format
 
     return hf_format.load(model, safetensors_path)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LoadResult":
+        from ttml.distributed_checkpointing.formats.hf import LoadResult
+
+        return LoadResult
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

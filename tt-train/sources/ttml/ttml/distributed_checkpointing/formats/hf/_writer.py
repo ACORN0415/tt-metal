@@ -40,6 +40,7 @@ from ._spec import (
     HfSpec,
     HfSpecProvider,
     HfTensors,
+    _validate_layout,
     check_canonical_shape,
     check_fused_layout,
     check_spec_kind,
@@ -298,23 +299,12 @@ def write(
         names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
         raise ValueError(f"write requires an explicit dtype ({names})")
     written = _export_dtype(dtype, set())
-    if not isinstance(layout, Mapping):
-        raise TypeError(f"layout must be a mapping of parameter names to HfTensors, got {type(layout).__name__}")
-    if not layout:
-        raise ValueError("layout must map at least one parameter")
+    _validate_layout(layout, source="layout")
     if patch_hf_config is not None and not callable(patch_hf_config):
         raise TypeError(f"patch_hf_config must be callable or None, got {type(patch_hf_config).__name__}")
-    shapes: dict[str, tuple[int, ...]] = {}
-    for key, held in layout.items():
-        if not isinstance(key, str) or not isinstance(held, HfTensors):
-            raise TypeError(
-                "layout must map str parameter names to HfTensors, "
-                f"got ({type(key).__name__}, {type(held).__name__})"
-            )
-        for tensor in held.tensors:
-            if tensor.name in shapes:
-                raise ValueError(f"duplicate HF tensor name in layout: {tensor.name}")
-            shapes[tensor.name] = tensor.shape
+    shapes: dict[str, tuple[int, ...]] = {
+        tensor.name: tensor.shape for held in layout.values() for tensor in held.tensors
+    }
 
     out_path = Path(out_dir)
     resolved_out = _validate_out_dir(out_path)

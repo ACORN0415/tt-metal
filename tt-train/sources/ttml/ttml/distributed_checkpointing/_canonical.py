@@ -321,6 +321,27 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
             )
 
 
+def _extract_local_shards(
+    lt: LiveTensor, array: np.ndarray, local: set[tuple[int, ...]]
+) -> dict[tuple[int, ...], np.ndarray]:
+    """Cast canonical *array* to *lt*'s logical dtype, map to global device layout, and slice this rank's shards."""
+    info = lt.info
+    typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
+    global_array = from_canonical(typed, info.transform, info.global_shape)
+    carrier = _carrier(info.key, info.dtype)
+    shards: dict[tuple[int, ...], np.ndarray] = {}
+    for chunk in chunk_boxes(info.label, info.local_shape):
+        if chunk.mesh_coord in local and chunk.group not in shards:
+            part = global_array[chunk.box.slices()]
+            if part.size < global_array.size:
+                # Copy slices out of a larger global array so global_array can be freed before _place.
+                part = np.require(np.array(part, order="C", copy=True), requirements=["C", "A"])
+            else:
+                part = np.require(part, requirements=["C", "A"])
+            shards[chunk.group] = part.view(carrier)
+    return shards
+
+
 def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them, or any tied alias
     recorded in ``live_keys``) into the live ``model``: the inverse of ``canonical_parameters``. Each array is laid out
@@ -436,18 +457,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         shared_mesh = _shares_mesh(local, device)
         for name, array in canonical.items():
             lt = live[name]
-            info = lt.info
             placing = False
             try:
-                typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
-                global_array = from_canonical(typed, info.transform, info.global_shape)
-                carrier = _carrier(info.key, info.dtype)
-                shards: dict[tuple[int, ...], np.ndarray] = {}
-                for chunk in chunk_boxes(info.label, info.local_shape):
-                    if chunk.mesh_coord in local and chunk.group not in shards:
-                        shards[chunk.group] = np.require(
-                            global_array[chunk.box.slices()], requirements=["C", "A"]
-                        ).view(carrier)
+                shards = _extract_local_shards(lt, array, local)
                 placing = True
                 _place(lt, shards, device, local)
                 placed.append(name)
