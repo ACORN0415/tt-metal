@@ -92,6 +92,26 @@ inline __attribute__((always_inline)) uint32_t fast_udiv_140(uint32_t n) {
     return (((uint64_t)n * 0xEA0EA0EB) >> 32) >> 7;
 }
 
+// Compile-time magic numbers for division by an arbitrary constant d (Granlund & Montgomery, round-up method).
+template <uint32_t d>
+struct generic_div_magic {
+    static_assert(d != 0, "division by zero");
+    static constexpr uint32_t shift = [] {
+        uint32_t l = 0;
+        while ((1ull << l) < d) {
+            l++;
+        }
+        return l;
+    }();
+    // ceil(2^(32+shift)/d) is < 2^33; computed without 128-bit math as 2^32*q + ceil(r*2^32/d), q,r = 2^shift divmod d.
+    static constexpr uint64_t mult_full = [] {
+        uint64_t q = (1ull << shift) / d, r = (1ull << shift) % d;
+        return (q << 32) + (((r << 32) + d - 1) / d);
+    }();
+    static constexpr bool fits_32 = mult_full < (1ull << 32);
+    static constexpr uint32_t mult = (uint32_t)mult_full;  // low 32 bits; the 2^32 term is handled by the add-indicator form
+};
+
 template <uint32_t d>
 inline __attribute__((always_inline)) uint32_t udivsi3_const_divisor(uint32_t n) {
     // Uses embedding style magic number
@@ -143,9 +163,15 @@ inline __attribute__((always_inline)) uint32_t udivsi3_const_divisor(uint32_t n)
         return fast_udiv_130(n);
     } else if constexpr (d == 140) {
         return fast_udiv_140(n);
+    } else if constexpr ((d & (d - 1)) == 0) {
+        return n >> generic_div_magic<d>::shift;
+    } else if constexpr (generic_div_magic<d>::fits_32) {
+        // Any other constant divisor: multiply by ceil(2^(32+l)/d), exact for all 32-bit n.
+        return (uint32_t)(((uint64_t)n * generic_div_magic<d>::mult) >> 32) >> generic_div_magic<d>::shift;
     } else {
-        // Fallback to division instruction. This takes six to 33 cycles on WH/BH.
-        return n / d;
+        // 33-bit multiplier: add-indicator form keeps every step in 32 bits.
+        uint32_t t = (uint32_t)(((uint64_t)n * generic_div_magic<d>::mult) >> 32);
+        return (t + ((n - t) >> 1)) >> (generic_div_magic<d>::shift - 1);
     }
 }
 template <uint32_t d>
