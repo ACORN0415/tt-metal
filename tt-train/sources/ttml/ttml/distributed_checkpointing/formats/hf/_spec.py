@@ -6,15 +6,17 @@
 
 A model declares an :class:`HfSpec` whose ``layout`` maps each TTML parameter name to an :class:`HfTensors` describing
 which HF tensors its rows hold (a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged
-(``from_hf`` when loading from HF into TTML, ``to_hf`` when exporting from TTML back to HF). The spec is built from
-the model's config, so it serves both live models and offline DCP checkpoints.
+(``from_hf`` when loading from HF into TTML, ``to_hf`` when exporting from TTML back to HF), along with any
+model-specific checkpoint rules (name normalization, tied-embedding pairs, ignored non-weight keys, pre-load hooks,
+and export ``config.json`` patching). The spec is built from the model's config, so it serves both live models and
+offline DCP checkpoints.
 """
 
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 import numpy as np
 
@@ -31,6 +33,8 @@ class HfTensor:
 
     name: str  # as HF names it, e.g. "model.layers.0.self_attn.q_proj.weight"
     shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
+    # The parameter holds the tensor transposed: GPT-2's Conv1D stores [in, out] where a linear layer holds [out, in].
+    transposed: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str):
@@ -48,11 +52,35 @@ class HfTensor:
             raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {shape}")
         if any(dim <= 0 for dim in shape):
             raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {shape}")
+        if self.transposed and len(shape) != 2:
+            raise ValueError(f"{self.name}: only a 2-D tensor can be held transposed")
+
+    @property
+    def block_shape(self) -> tuple[int, ...]:
+        """The shape of the block as the parameter holds it."""
+        return (self.shape[1], self.shape[0]) if self.transposed else self.shape
 
     @property
     def rows(self) -> int:
         """The rows it fills in the parameter: a 1-D tensor is part of one row."""
-        return self.shape[0] if len(self.shape) == 2 else 1
+        if len(self.shape) != 2:
+            return 1
+        return self.shape[1] if self.transposed else self.shape[0]
+
+    @property
+    def cols(self) -> int:
+        """The columns it fills in the parameter."""
+        if len(self.shape) != 2:
+            return self.shape[0]
+        return self.shape[0] if self.transposed else self.shape[1]
+
+    def to_block(self, value: np.ndarray) -> np.ndarray:
+        """The tensor's HF *value* as the parameter holds it."""
+        return value.T if self.transposed else value
+
+    def from_block(self, block: np.ndarray) -> np.ndarray:
+        """The parameter's *block* as HF holds the tensor."""
+        return (block.T if self.transposed else block).reshape(self.shape)
 
 
 @dataclass(frozen=True)
@@ -82,7 +110,7 @@ class HfTensors:
             raise TypeError(f"{[t.name for t in tensors]}: from_hf and to_hf must be callable")
         if len({len(t.shape) for t in tensors}) > 1:
             raise ValueError(f"{[t.name for t in tensors]}: a parameter holds 1-D or 2-D tensors, not both")
-        if not self.is_row_vector and len({t.shape[1] for t in tensors}) > 1:
+        if not self.is_row_vector and len({t.cols for t in tensors}) > 1:
             raise ValueError(f"{[t.name for t in tensors]}: 2-D tensors stacked by rows must share one column count")
 
     @property
@@ -95,18 +123,35 @@ class HfTensors:
         """The 2-D canonical shape ``(rows, cols)`` this parameter must hold."""
         if self.is_row_vector:
             return 1, sum(tensor.shape[0] for tensor in self.tensors)
-        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].shape[1]
+        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].cols
+
+
+@dataclass(frozen=True)
+class HfLoadPlan:
+    """Optional per-checkpoint adjustments returned by :attr:`HfSpec.prepare_load`."""
+
+    layout: Mapping[str, HfTensors] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    allow_row_padding: Collection[str] = ()
+    slice_rows: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class HfSpec:
     """Model-specific conversion contract between TTML parameters and a HuggingFace checkpoint.
 
-    Models supply an ``HfSpec`` via ``hf_spec()`` (or a plain ``layout`` mapping via ``hf_layout()``); the format
-    utilities in ``ttml.distributed_checkpointing.formats.hf`` apply it to export checkpoints.
+    Models declare *what* maps to *what* via ``hf_spec()`` (or a plain ``layout`` mapping via ``hf_layout()``); the
+    format utilities in ``ttml.distributed_checkpointing.formats.hf`` own reading and writing the safetensors files.
     """
 
     layout: Mapping[str, HfTensors]
+    canonical_name: Callable[[str], str] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    ignored_key_suffixes: tuple[str, ...] = ()
+    # (embed_key, head_key) when the model is weight-tied: load() refuses a checkpoint that ships a distinct
+    # head_key tensor, since a tied model has no separate parameter for it.
+    tied_embeddings: tuple[str, str] | None = None
+    prepare_load: Callable[[Any, set[str], Mapping[str, HfTensors]], HfLoadPlan | None] | None = None
     patch_hf_config: ConfigPatcher | None = None
 
     def __post_init__(self) -> None:
@@ -231,10 +276,10 @@ def check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[
 
 
 def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
-    """The HF tensors one parameter holds, from its canonical values: the inverse of how a loader assembles the
-    parameter from them. *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly
-    the tensors' elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from
-    its one row. Each tensor is a copy, never a view of *array*."""
+    """The HF tensors one parameter holds, from its canonical values: the inverse of :func:`assemble_hf_tensors`.
+    *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly the tensors'
+    elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from its one row.
+    Each tensor is a copy, never a view of *array*."""
     names = [tensor.name for tensor in held.tensors]
     array = np.asarray(array)
     check_canonical_shape(str(names), held, array.shape)
@@ -251,10 +296,34 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
         raise RuntimeError(f"{names}: to_hf returned {len(blocks)} blocks, expected {len(held.tensors)}")
     result: dict[str, np.ndarray] = {}
     for tensor, block in zip(held.tensors, blocks, strict=True):
-        if block.shape != tensor.shape:
-            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.shape}")
-        result[tensor.name] = block.copy()
+        if block.shape != tensor.block_shape:
+            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
+        result[tensor.name] = tensor.from_block(block).copy()
     return result
+
+
+def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np.ndarray:
+    """One parameter's canonical ``[rows, cols]`` array from the HF tensors it holds: the inverse of
+    :func:`split_hf_tensors`. *values* maps each tensor's name to its value, which must have the tensor's shape."""
+    names = [tensor.name for tensor in held.tensors]
+    blocks = []
+    for tensor in held.tensors:
+        if tensor.name not in values:
+            raise RuntimeError(f"{tensor.name}: missing from values")
+        value = np.asarray(values[tensor.name])
+        if tuple(value.shape) != tuple(tensor.shape):
+            raise RuntimeError(f"{tensor.name}: has shape {list(value.shape)}; the model implies {list(tensor.shape)}")
+        blocks.append(tensor.to_block(value))
+    if held.from_hf is not None:
+        blocks = held.from_hf(*blocks)
+    if len(blocks) != len(held.tensors):
+        raise RuntimeError(f"{names}: from_hf returned {len(blocks)} blocks, expected {len(held.tensors)}")
+    for tensor, block in zip(held.tensors, blocks, strict=True):
+        if block.shape != tensor.block_shape:
+            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
+    if held.is_row_vector:
+        return np.concatenate([block.reshape(-1) for block in blocks]).reshape(1, -1)
+    return np.concatenate(blocks, axis=0)
 
 
 def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Sequence[int]) -> None:
