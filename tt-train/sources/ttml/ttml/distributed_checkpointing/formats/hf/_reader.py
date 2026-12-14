@@ -10,6 +10,7 @@ from collections.abc import Callable, Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -230,10 +231,21 @@ def _check_missing_sources(
     source: Callable[[str], str | None],
     *,
     tied_embeddings: tuple[str, str] | None = None,
-) -> None:
-    """Raise an informative error if any HF tensor required by *layout* is absent from *checkpoint*."""
-    missing = {param: [t.name for t in held.tensors if source(t.name) is None] for param, held in layout.items()}
-    missing = {param: sources for param, sources in missing.items() if sources}
+) -> dict[str, str]:
+    """Raise an informative error if any HF tensor required by *layout* is absent from *checkpoint*, else return the
+    resolved ``{hf_name: checkpoint_key}`` map."""
+    resolved: dict[str, str] = {}
+    missing: dict[str, list[str]] = {}
+    for param, held in layout.items():
+        param_missing: list[str] = []
+        for tensor in held.tensors:
+            src = source(tensor.name)
+            if src is None:
+                param_missing.append(tensor.name)
+            else:
+                resolved[tensor.name] = src
+        if param_missing:
+            missing[param] = param_missing
     if missing:
         detail = "".join(
             f"\n  {param}: the checkpoint has no {', '.join(sources)}" for param, sources in missing.items()
@@ -241,12 +253,15 @@ def _check_missing_sources(
         hint = ""
         if tied_embeddings is not None:
             embed_key, head_key = tied_embeddings
-            if embed_key in checkpoint.names and all(sources == [head_key] for sources in missing.values()):
+            if (embed_src := source(embed_key)) is not None and all(
+                sources == [head_key] for sources in missing.values()
+            ):
                 hint = (
                     f"\nA tied checkpoint ships no {head_key}; enable weight tying (e.g. weight_tying=Enabled) "
-                    f"or pass aliases={{{head_key!r}: {embed_key!r}}}."
+                    f"or pass aliases={{{head_key!r}: {embed_src!r}}}."
                 )
         raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
+    return resolved
 
 
 def _normalize_layout_aliases(
@@ -265,6 +280,25 @@ def _normalize_layout_aliases(
             )
         seen_primary[primary] = name
         normalized[primary] = held
+    return normalized
+
+
+def _normalize_slice_rows(
+    slices: Mapping[str, int],
+    name_to_primary: Mapping[str, str],
+) -> dict[str, int]:
+    """Map tied-parameter aliases in *slices* to their primary names, refusing conflicting duplicate aliases."""
+    normalized: dict[str, int] = {}
+    seen_primary: dict[str, str] = {}
+    for name, n_rows in slices.items():
+        primary = name_to_primary.get(name, name)
+        if primary in seen_primary:
+            raise ValueError(
+                f"{name} and {seen_primary[primary]} name the same tied parameter ({primary}) in slice_rows; "
+                "include only one"
+            )
+        seen_primary[primary] = name
+        normalized[primary] = n_rows
     return normalized
 
 
@@ -308,6 +342,7 @@ def load(
     Raises:
         FileNotFoundError: *directory* does not exist or has no .safetensors files.
         NotADirectoryError: *directory* exists and is not a directory.
+        LazyParameterError: *model* still has unmaterialized lazy parameters.
         LayoutError: a fused parameter is TP-sharded without declaring ``fused_segments``.
         TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``, *spec* /
             *canonical_name* / *aliases* / *allow_row_padding* / *slice_rows* has an unsupported type, or
@@ -379,7 +414,9 @@ def load(
                 if isinstance(directory, HfCheckpoint)
                 else stack.enter_context(HfCheckpoint(directory, resolved_canonical))
             )
-            layout: Mapping[str, HfTensors] = _normalize_layout_aliases(resolved_spec.layout, pre_by_name)
+            layout: Mapping[str, HfTensors] = MappingProxyType(
+                _normalize_layout_aliases(resolved_spec.layout, pre_by_name)
+            )
             plan_aliases: Mapping[str, str] = {}
             plan_pad: tuple[str, ...] = ()
             plan_slices: Mapping[str, int] = {}
@@ -398,8 +435,8 @@ def load(
             merged_aliases: dict[str, str] = {**resolved_spec.aliases, **plan_aliases, **caller_aliases}
             pad_allowed: set[str] = {pre_by_name.get(name, name) for name in (*plan_pad, *caller_pad_allowed)}
             row_slices: dict[str, int] = {
-                **{pre_by_name.get(k, k): v for k, v in plan_slices.items()},
-                **{pre_by_name.get(k, k): v for k, v in caller_slice_rows.items()},
+                **_normalize_slice_rows(plan_slices, pre_by_name),
+                **_normalize_slice_rows(caller_slice_rows, pre_by_name),
             }
 
             seen_primary = _resolve_layout_primaries(
@@ -433,11 +470,13 @@ def load(
             if resolved_spec.tied_embeddings is not None:
                 _check_tied_embeddings(ckpt, layout, resolved_spec.tied_embeddings, source=source)
 
-            _check_missing_sources(ckpt, layout, source, tied_embeddings=resolved_spec.tied_embeddings)
+            resolved_sources = _check_missing_sources(
+                ckpt, layout, source, tied_embeddings=resolved_spec.tied_embeddings
+            )
 
             for name, held in layout.items():
                 for tensor in held.tensors:
-                    src = source(tensor.name)
+                    src = resolved_sources[tensor.name]
                     shape = ckpt.shape(src)
                     if name in row_slices:
                         n_rows = row_slices[name]
@@ -450,25 +489,54 @@ def load(
                         raise RuntimeError(
                             f"{src}: has shape {list(shape)}; the model's config implies {list(tensor.shape)}"
                         )
-            return ckpt, layout, seen_primary, merged_aliases, pad_allowed, row_slices, source
 
-        checkpoint, layout, seen_primary, merged_aliases, pad_allowed, row_slices, source = _run_phase(
-            group, "opening and validating the HF checkpoint", open_and_validate_checkpoint
-        )
+            agreement_hash: int | None = None
+            agreement_shown: Any = None
+            if group.size > 1:
+                dir_label = None if isinstance(directory, HfCheckpoint) else str(Path(directory).resolve())
+                layout_sig = [
+                    (name, [(t.name, t.shape, t.transposed) for t in held.tensors], held.from_hf is not None)
+                    for name, held in layout.items()
+                ]
+                agreement = (
+                    dir_label,
+                    ckpt._manifest(),
+                    layout_sig,
+                    sorted(merged_aliases.items()),
+                    sorted(pad_allowed),
+                    sorted(row_slices.items()),
+                )
+                agreement_hash = state_hash(agreement)
+                agreement_shown = (dir_label, len(ckpt.names), len(layout), sorted(merged_aliases.items()))
+
+            return (
+                ckpt,
+                layout,
+                seen_primary,
+                pad_allowed,
+                row_slices,
+                resolved_sources,
+                agreement_hash,
+                agreement_shown,
+            )
+
+        (
+            checkpoint,
+            layout,
+            seen_primary,
+            pad_allowed,
+            row_slices,
+            resolved_sources,
+            agreement_hash,
+            agreement_shown,
+        ) = _run_phase(group, "opening and validating the HF checkpoint", open_and_validate_checkpoint)
 
         if group.size > 1:
-            dir_label = None if isinstance(directory, HfCheckpoint) else str(Path(directory).resolve())
-            agreement = (
-                dir_label,
-                checkpoint._manifest(),
-                sorted(merged_aliases.items()),
-                sorted(pad_allowed),
-                sorted(row_slices.items()),
-            )
+            assert agreement_hash is not None
             group.agree(
                 "the HF checkpoint and load options",
-                state_hash(agreement),
-                shown=(dir_label, len(checkpoint.names), sorted(merged_aliases.items())),
+                agreement_hash,
+                shown=agreement_shown,
             )
 
         def collect_and_validate_model():
@@ -514,7 +582,7 @@ def load(
                 try:
                     values = {}
                     for tensor in held.tensors:
-                        src = source(tensor.name)
+                        src = resolved_sources[tensor.name]
                         used.add(src)
                         if name in row_slices:
                             values[tensor.name] = checkpoint.slice(src, slice(0, row_slices[name]))

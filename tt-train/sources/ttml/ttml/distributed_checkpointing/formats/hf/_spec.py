@@ -188,7 +188,8 @@ def _validate_layout(layout: Any, *, source: str) -> dict[str, HfTensors]:
     for key, value in layout.items():
         if not isinstance(key, str) or not isinstance(value, HfTensors):
             raise TypeError(
-                f"{source} must map str parameter names to HfTensors, got ({type(key).__name__}, {type(value).__name__})"
+                f"{source} must map str parameter names to HfTensors, "
+                f"got ({type(key).__name__}, {type(value).__name__})"
             )
         if not key:
             raise ValueError(f"{source} parameter names must be non-empty strings")
@@ -523,9 +524,10 @@ def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np
         np.result_type(*(block.dtype for block in blocks))
     except TypeError:
         float_dtypes = set(HF_FLOAT_DTYPES.values())
-        if all(block.dtype in float_dtypes or np.issubdtype(block.dtype, np.floating) for block in blocks):
+        native_dtypes = [b.dtype if b.dtype.byteorder in ("=", "|") else b.dtype.newbyteorder("=") for b in blocks]
+        if all(dt in float_dtypes or np.issubdtype(dt, np.floating) for dt in native_dtypes):
             # Mixed float16 + bfloat16 have no common numpy dtype; promote to the smallest lossless float dtype.
-            target = np.result_type(np.float32, *(b.dtype for b in blocks if b.dtype != _BF16))
+            target = np.result_type(np.float32, *(dt for dt in native_dtypes if dt != _BF16))
             blocks = [block.astype(target) for block in blocks]
         else:
             raise

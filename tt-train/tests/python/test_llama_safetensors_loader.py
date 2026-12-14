@@ -52,7 +52,6 @@ from ttml.models.llama import (
     load_from_safetensors,
 )
 from ttml.models.llama.hf_format import (
-    _TIED_NAMES,
     _canonical,
     _check_coverage,
 )
@@ -82,6 +81,7 @@ from ttml.distributed_checkpointing.formats.hf._writer import _export_dtype, _or
 from ttml.parallel import TPStrategy
 
 ROW_DIM, COL_DIM = 2, 3
+_TIED_NAMES = ("Llama/fc/weight", "Llama/tok_emb/weight")
 
 
 def _interleave_blocks(blocks, tp_size: int) -> np.ndarray:
@@ -355,13 +355,35 @@ class TestCoverage:
         assert "no rule feeds       Llama/blocks/0/attention/q_linear/weight" in message
         assert "no such parameter   Llama/blocks/0/attention/qkv_linear/weight" in message
 
-    def test_hf_layout_infers_custom_root_prefix_from_parameter_names(self):
+    def test_hf_layout_infers_custom_root_prefix_from_parameter_names(self, expect_error):
         config = coverage_config(weight_tying=WeightTyingType.Enabled)
         custom_names = {n.replace("Llama/", "MyLlama/", 1) for n in param_names(_PER_LAYER_FUSED) - {"Llama/fc/weight"}}
         layout = hf_layout(config, custom_names)
         assert set(layout) == custom_names
         assert all(name.startswith("MyLlama/") for name in layout)
         _check_coverage(custom_names, layout, frozenset())
+
+        # Nested wrapper root inferred from /ln_fc/gamma even with an alphabetically earlier unrelated prefix.
+        nested_names = {
+            n.replace("Llama/", "Wrapper/backbone/", 1) for n in param_names(_PER_LAYER_FUSED) - {"Llama/fc/weight"}
+        }
+        nested_layout = hf_layout(config, nested_names | {"Adapter/lora_a"})
+        assert set(nested_layout) == nested_names
+
+        # Explicit root is preserved even when parameter_names is given.
+        explicit = hf_layout(config, ["Wrapper/backbone/tok_emb/weight"], root="Wrapper/backbone")
+        assert "Wrapper/backbone/tok_emb/weight" in explicit
+
+        # Slashless names fall back to "Llama"; non-str / empty names and bad root are rejected.
+        assert "Llama/fc/weight" in hf_layout(config, ["bias"])
+        with expect_error(TypeError, "parameter_names elements must be str"):
+            hf_layout(config, [123])
+        with expect_error(ValueError, "non-empty strings"):
+            hf_layout(config, [""])
+        with expect_error(TypeError, "root must be str or None"):
+            hf_layout(config, root=42)
+        with expect_error(ValueError, "root must be a non-empty string"):
+            hf_layout(config, root="")
 
     def test_attention_biases_are_declared_init_only(self):
         """HF Llama ships no attention biases, so a biased model must still be loadable."""
@@ -460,6 +482,25 @@ class TestSources:
             lambda n: n if n in headers.names else (aliases.get(n) if aliases.get(n) in headers.names else None),
             tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
         )
+        # Hint still fires and suggests the resolved alias target when embed_key itself is aliased.
+        aliased_headers = HeadersOnly(
+            dict.fromkeys(
+                (self.sources_of(layout) - {"lm_head.weight", "model.embed_tokens.weight"}) | {"custom_embed.weight"},
+                (1, 1),
+            )
+        )
+        embed_alias = {"model.embed_tokens.weight": "custom_embed.weight"}
+        with expect_error(RuntimeError, r"aliases=\{'lm_head\.weight': 'custom_embed\.weight'\}"):
+            _check_missing_sources(
+                aliased_headers,
+                layout,
+                lambda n: (
+                    n
+                    if n in aliased_headers.names
+                    else (embed_alias.get(n) if embed_alias.get(n) in aliased_headers.names else None)
+                ),
+                tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
+            )
 
     @staticmethod
     def write_tied(directory, layout, lm_head_offset: float) -> HfCheckpoint:
@@ -1157,6 +1198,11 @@ class TestAssembleHfTensors:
         out_3 = assemble_hf_tensors({"a": a, "b": b, "c": c}, held_3)
         assert out_3.dtype == np.float64 and np.array_equal(out_3[4:], c)
 
+        # Non-native big-endian bfloat16 mixed with float16 promotes cleanly to float32.
+        a_be = a.astype(np.dtype(ml_dtypes.bfloat16).newbyteorder(">"))
+        out_be = assemble_hf_tensors({"a": a_be, "b": b}, held_2d)
+        assert out_be.dtype == np.float32 and np.array_equal(out_be[:2], a.astype(np.float32))
+
     def test_hf_spec_and_load_plan_validate_and_freeze_all_fields(self, expect_error):
         layout = {"w": HfTensors((HfTensor("w", (2, 2)),))}
         aliases = {"a": "b"}
@@ -1422,10 +1468,17 @@ class TestLoad:
         hf_format.load(model, tmp_path, spec=spec_plan_wins)
         assert np.array_equal(placed["head"].reshape(8, 2)[:6], w_emb)
 
-        # Invalid prepare_load return type raises TypeError.
+        # Invalid prepare_load return type raises TypeError; layout passed to prepare_load is read-only.
         bad_spec = HfSpec(layout=full_layout, prepare_load=lambda _c, _n, _l: {"not": "a plan"})
         with expect_error(TypeError, "HfLoadPlan or None"):
             hf_format.load(model, tmp_path, spec=bad_spec)
+
+        def mutating_prepare(_ckpt, _names, layout_view):
+            layout_view["tok"] = "bad"
+            return None
+
+        with expect_error(TypeError, "does not support item assignment"):
+            hf_format.load(model, tmp_path, spec=HfSpec(layout=full_layout, prepare_load=mutating_prepare))
 
         # Untied Llama spec loads from a tied checkpoint when aliases maps lm_head.weight -> model.embed_tokens.weight.
         tied_dir = tmp_path / "llama_tied"
@@ -1484,6 +1537,14 @@ class TestLoad:
                     "Llama/fc/weight": HfTensors((HfTensor("lm_head.weight", (4, 2)),)),
                     "Llama/tok_emb/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),)),
                 },
+            )
+        # Conflicting tied aliases in slice_rows are also refused instead of silently overwritten.
+        with expect_error(ValueError, "same tied parameter.*slice_rows"):
+            hf_format.load(
+                model,
+                tmp_path,
+                spec={"Llama/fc/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),))},
+                slice_rows={"Llama/fc/weight": 2, "Llama/tok_emb/weight": 4},
             )
         assert not placed and not reshard_calls
 
@@ -1579,6 +1640,17 @@ class TestLoad:
             hf_format.load(model, d_main, spec={"w": HfTensors((HfTensor("w3d", (4, 2)),))})
         with expect_error(RuntimeError, "stored as I8"):
             hf_format.load(model, d_main, spec={"w": HfTensors((HfTensor("q", (4, 2)),))})
+
+        # Unmaterialized lazy parameters fail before FSDP resharding.
+        orig_py_params = reader_mod._python_parameters
+        monkeypatch.setattr(
+            reader_mod,
+            "_python_parameters",
+            lambda _m, _p: (_ for _ in ()).throw(dcp.LazyParameterError("w has not been materialized")),
+        )
+        with expect_error(dcp.LazyParameterError, "has not been materialized"):
+            hf_format.load(model, d_main, spec={"w": HfTensors((HfTensor("w", (4, 2)),))})
+        monkeypatch.setattr(reader_mod, "_python_parameters", orig_py_params)
         assert not reshard_calls and not placed and fsdp_state._cached_shards == {"k": "v"}
 
         # Model-side errors run after reshard_fsdp_modules but before clearing _cached_shards or writing any parameter.
@@ -1698,10 +1770,11 @@ class TestLoad:
         assert phases_seen == ["checking HF load arguments", "opening and validating the HF checkpoint"]
         assert not reshard_calls and not placed
 
-        # Ranks disagreeing on checkpoint manifest / options fail in group.agree before resharding.
-        agreed_names: list[str] = []
+        # Ranks disagreeing on checkpoint manifest / layout / options fail in group.agree before resharding,
+        # and the agreement hash actually changes when layout or aliases differ.
+        seen_hashes: list[int] = []
 
-        class DisagreeingGroup:
+        class RecordingGroup:
             size = 2
             rank = 0
 
@@ -1709,17 +1782,26 @@ class TestLoad:
                 return fn()
 
             def agree(self, name, value, shown=None):
-                agreed_names.append(name)
+                seen_hashes.append(value)
                 raise dcp.CheckpointError(f"the ranks disagree on {name}")
 
+        d_agree = tmp_path / "agree"
+        d_agree.mkdir()
+        save_checkpoint(d_agree, {"a": np.ones((4, 2), np.float32), "b": np.full((4, 2), 2.0, np.float32)})
         model2, placed2, reshard_calls2 = self._setup_fake_load(
             monkeypatch,
-            {"w": {"dtype": "F32"}},
-            group=DisagreeingGroup(),
+            {"p1": {"dtype": "F32"}, "p2": {"dtype": "F32"}},
+            group=RecordingGroup(),
         )
+        spec_a = {"p1": HfTensors((HfTensor("a", (4, 2)),))}
+        spec_ab = {"p1": HfTensors((HfTensor("a", (4, 2)),)), "p2": HfTensors((HfTensor("b", (4, 2)),))}
         with expect_error(dcp.CheckpointError, "the ranks disagree on the HF checkpoint and load options"):
-            hf_format.load(model2, tmp_path, spec={"w": HfTensors((HfTensor("w", (4, 2)),))})
-        assert agreed_names == ["the HF checkpoint and load options"]
+            hf_format.load(model2, d_agree, spec=spec_a)
+        with expect_error(dcp.CheckpointError, "the ranks disagree on the HF checkpoint and load options"):
+            hf_format.load(model2, d_agree, spec=spec_ab)
+        with expect_error(dcp.CheckpointError, "the ranks disagree on the HF checkpoint and load options"):
+            hf_format.load(model2, d_agree, spec=spec_a, aliases={"x": "a"})
+        assert len(seen_hashes) == 3 and len(set(seen_hashes)) == 3
         assert not reshard_calls2 and not placed2
 
 

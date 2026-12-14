@@ -41,7 +41,6 @@ _NOT_WEIGHTS = ("rotary_emb.inv_freq",)
 
 # Tying makes these one parameter, so the model keeps whichever name it walks first.
 _TIED_SUFFIXES = ("fc/weight", "tok_emb/weight")
-_TIED_NAMES = tuple(f"Llama/{suffix}" for suffix in _TIED_SUFFIXES)
 
 
 def _canonical(name: str) -> str:
@@ -53,24 +52,38 @@ def _canonical(name: str) -> str:
 def hf_layout(
     config: LlamaConfig,
     parameter_names: Iterable[str] | None = None,
-    root: str = "Llama",
+    root: str | None = None,
 ) -> dict[str, HfTensors]:
     """Map each parameter of a Llama built from *config* to the HF tensors its rows hold, in order.
 
     The one table load and export both read: a fused parameter holds several tensors (``qkv_linear`` q, k and v;
     ``w_gate_up`` gate and up), q and k rows are in TTML's RoPE order, and a tied embedding appears once. Shapes are
     HF's, which a canonical parameter matches: no TP interleave, no vocab padding. No model is needed, so the layout
-    serves a dcp checkpoint as well as a live model. *parameter_names* gives the module root prefix and decides which
-    of the tied names (``<root>/fc/weight``, ``<root>/tok_emb/weight``) the embedding goes by; when omitted it defaults
-    to ``root`` and ``<root>/fc/weight`` (``Llama.hf_layout()`` passes the model's own parameter names).
+    serves a dcp checkpoint as well as a live model. *parameter_names* infers the module root prefix (when *root* is
+    omitted) and decides which of the tied names (``<root>/fc/weight``, ``<root>/tok_emb/weight``) the embedding goes
+    by; when omitted they default to ``"Llama"`` and ``Llama/fc/weight`` (``Llama.hf_layout()`` passes the model's own
+    parameter names).
     """
-    if isinstance(parameter_names, (str, bytes, bytearray)):
-        raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
     from ttml.distributed_checkpointing.formats.hf import HfTensor, HfTensors
+    from ttml.distributed_checkpointing.formats.hf._spec import _validate_str_iterable
 
-    names = set(parameter_names) if parameter_names is not None else None
-    if names:
-        root = min(names).split("/", 1)[0]
+    names: set[str] | None = None
+    if parameter_names is not None:
+        names = set(_validate_str_iterable(parameter_names, source="parameter_names", item_desc="parameter names"))
+    if root is None:
+        if names and (anchor := next((n for n in sorted(names) if n.endswith("/ln_fc/gamma")), None)) is not None:
+            resolved_root = anchor.removesuffix("/ln_fc/gamma")
+        elif names and (slashed := [n for n in names if "/" in n]):
+            resolved_root = min(slashed).split("/", 1)[0]
+        else:
+            resolved_root = "Llama"
+    else:
+        if not isinstance(root, str):
+            raise TypeError(f"root must be str or None, got {type(root).__name__}")
+        if not root:
+            raise ValueError("root must be a non-empty string")
+        resolved_root = root
+    root = resolved_root
 
     hidden = config.hidden_size
     embedding_shape = (config.vocab_size, hidden)
@@ -212,7 +225,7 @@ def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
 def hf_spec(
     config: LlamaConfig,
     parameter_names: Iterable[str] | None = None,
-    root: str = "Llama",
+    root: str | None = None,
 ) -> HfSpec:
     """The HuggingFace conversion spec for a Llama built from *config*."""
     from ttml.distributed_checkpointing.formats.hf import HfSpec
