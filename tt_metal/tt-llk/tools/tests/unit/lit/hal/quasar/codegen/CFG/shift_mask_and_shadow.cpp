@@ -53,6 +53,8 @@ extern "C" __attribute__((noinline, used)) void reference_shift_mask_low_and_hig
 
 extern "C" __attribute__((noinline, used)) void commit_shadow_words()
 {
+    // Pending-only commit (COMMIT_SHADOW(0))
+    cfg::commit_pending_shadow();
     // ALU slots 0..2 via AluReg0..2
     cfg::commit_shadow<cfg::AluReg0>();
     cfg::commit_shadow<cfg::AluReg1>();
@@ -67,6 +69,7 @@ extern "C" __attribute__((noinline, used)) void commit_shadow_words()
 
 extern "C" __attribute__((noinline, used)) void reference_commit_shadow_words()
 {
+    TTI_COMMIT_SHADOW(0u);
     TTI_COMMIT_SHADOW(1u << 0);
     TTI_COMMIT_SHADOW(1u << 1);
     TTI_COMMIT_SHADOW(1u << 2);
