@@ -177,20 +177,23 @@ sfpi_inline void _tan_bf16_rows_() {
     // P0 is representable as bf16 and P1 as fp16: one SFPLOADI each.
     constexpr float P0 = -0x1.92p+0f;
     constexpr float P1 = -0x1.fbp-12f;
-    // vConstFloatPrgm2 is 2/PI and vConstFloatPrgm3 the 1.5*2^23 rounding bias: j = v * (2/PI) + 1.5*2^23
-    // leaves round(v / (PI/2)) in the mantissa bits (#67160: spelled as an SFPMAD).
+    // vConstFloatPrgm2 is 2/PI: j = v * (2/PI) + 1.5*2^23 leaves round(v / (PI/2)) in the mantissa bits
+    // (#67160: spelled as an SFPMAD). The bias is a literal at each use: vConstFloatPrgm3 is LREG11, the -1
+    // that compares lower to.
     const sfpi::vFloat inv_pio2 = sfpi::vConstFloatPrgm2;
-    const sfpi::vFloat rounding_bias = sfpi::vConstFloatPrgm3;
 
     sfpi::vFloat v0 = sfpi::dst_reg[0];
     sfpi::vFloat v1 = 0.0f, j1 = 0.0f, a1 = 0.0f, s1 = 0.0f, t1 = 0.0f;
     if constexpr (TWO) {
         v1 = sfpi::dst_reg[1];
     }
-    sfpi::vFloat j0 =
-        __builtin_rvtt_sfpmad(v0.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
-    if constexpr (TWO) {
-        j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+    sfpi::vFloat j0;
+    {
+        const sfpi::vFloat rounding_bias = 12582912.0f;
+        j0 = __builtin_rvtt_sfpmad(v0.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        if constexpr (TWO) {
+            j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        }
     }
     // Shift mantissa bits back; j is now round(v / (PI/2)) in fp32.
     j0 = j0 - 12582912.0f;
@@ -265,22 +268,23 @@ sfpi_inline void _tan_bf16_rows_() {
     if constexpr (TWO) {
         e1 = -r1 * y1 + 1.0f;
     }
-    sfpi::vFloat w0 = sfpi::dst_reg[0];
-    sfpi::vInt i0 = sfpi::as<sfpi::vInt>(sfpi::vFloat(
-        __builtin_rvtt_sfpmad(w0.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE)));
-    sfpi::vInt i1 = 0;
+    // Row 0 finishes before row 1's parity is formed: the bias literal needs an LReg, which is free only
+    // once y0 and e0 are dead.
+    {
+        const sfpi::vFloat rounding_bias = 12582912.0f;
+        sfpi::vFloat w0 = sfpi::dst_reg[0];
+        sfpi::vInt i0 = sfpi::as<sfpi::vInt>(sfpi::vFloat(
+            __builtin_rvtt_sfpmad(w0.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE)));
+        i0 <<= 31;
+        v_if(i0 < 0) { r0 = -y0 * e0 - y0; }
+        v_endif;
+    }
     if constexpr (TWO) {
+        const sfpi::vFloat rounding_bias = 12582912.0f;
         sfpi::vFloat w1 = sfpi::dst_reg[1];
-        i1 = sfpi::as<sfpi::vInt>(sfpi::vFloat(
+        sfpi::vInt i1 = sfpi::as<sfpi::vInt>(sfpi::vFloat(
             __builtin_rvtt_sfpmad(w1.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE)));
-    }
-    i0 <<= 31;
-    if constexpr (TWO) {
         i1 <<= 31;
-    }
-    v_if(i0 < 0) { r0 = -y0 * e0 - y0; }
-    v_endif;
-    if constexpr (TWO) {
         v_if(i1 < 0) { r1 = -y1 * e1 - y1; }
         v_endif;
     }
@@ -340,22 +344,23 @@ sfpi_inline void _sincos_rows_() {
         v1 = sfpi::dst_reg[1];
     }
 
-    // vConstFloatPrgm2 is 1/PI. sin: vConstFloatPrgm3 is the 1.5*2^23 rounding bias, and j = v/PI + 1.5*2^23
-    // leaves round(v/PI) in the mantissa bits (#67160: spelled as an SFPMAD). cos: vConstFloatPrgm3 is 0.5
-    // and the bias is added after.
+    // vConstFloatPrgm2 is 1/PI. sin: j = v/PI + 1.5*2^23 leaves round(v/PI) in the mantissa bits. cos: j = v/PI
+    // + 0.5, and the bias is added after. Both are one SFPMAD (#67160) with a literal addend: vConstFloatPrgm3
+    // is LREG11, the -1 that compares lower to.
+    const sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
     sfpi::vFloat j0;
     if constexpr (COS) {
-        j0 = v0 * sfpi::vConstFloatPrgm2 + sfpi::vConstFloatPrgm3;
+        const sfpi::vFloat half = 0.5f;
+        j0 = __builtin_rvtt_sfpmad(v0.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
         if constexpr (TWO) {
-            j1 = v1 * sfpi::vConstFloatPrgm2 + sfpi::vConstFloatPrgm3;
+            j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
         }
         j0 = j0 + 12582912.0f;
         if constexpr (TWO) {
             j1 = j1 + 12582912.0f;
         }
     } else {
-        const sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
-        const sfpi::vFloat rounding_bias = sfpi::vConstFloatPrgm3;
+        const sfpi::vFloat rounding_bias = 12582912.0f;
         j0 = __builtin_rvtt_sfpmad(v0.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
         if constexpr (TWO) {
             j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
@@ -729,11 +734,11 @@ inline void calculate_acos() {
     }
 }
 
-// computes exp(abs(x))/4 without overflow. k0..k2 are loop-invariant polynomial constants the caller binds
+// computes exp(abs(x))/4 without overflow. k0, k1 are loop-invariant polynomial constants the caller binds
 // before its row loop, so they stay LReg-resident instead of costing an SFPLOADI pair per row; i_max is 255.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
-    sfpi::vFloat x, sfpi::vFloat k0, sfpi::vFloat k1, sfpi::vFloat k2, sfpi::vInt i_max) {
+    sfpi::vFloat x, sfpi::vFloat k0, sfpi::vFloat k1, sfpi::vInt i_max) {
     // j = x * log2(e); i = round(abs(j)); j = (float)i;
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;
     sfpi::vFloat a = sfpi::setsgn(x, 0);
@@ -759,8 +764,8 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
 
         r = 1.37805939e-3f;
         r = r * f + k1;                      // 8.37312452e-3f
-        r = r * f + k2;                      // 4.16695364e-2f
-        r = r * f + sfpi::vConstFloatPrgm3;  // 1.66664720e-1f
+        r = r * f + 4.16695364e-2f;
+        r = r * f + 1.66664720e-1f;
         r = r * f + sfpi::vConstFloatPrgm2;
         i += 125;
         r = r * f + 1.0f;
@@ -783,17 +788,16 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
 // t = exp(a); cosh(a) = 0.5 * (t + 1/t)
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
-    // Loop-invariant constants held in LRegs (the row loop leaves three free); the sign of x is dropped
+    // Loop-invariant constants held in LRegs (the 32-bit row loop leaves three free); the sign of x is dropped
     // inside _sfpu_quarter_exp_abs_ (the vUInt8 conversion rounds |j|), so x goes in unmodified.
     const sfpi::vFloat k0 = is_fp32_dest_acc_en ? -1.42860677e-6f : 0.038877178f;
     const sfpi::vFloat k1 = is_fp32_dest_acc_en ? 8.37312452e-3f : 0.168174848f;
-    const sfpi::vFloat k2 = 4.16695364e-2f;
     const sfpi::vInt i_max = 255;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x, k0, k1, k2, i_max);
+        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x, k0, k1, i_max);
         // y and q_exp do not depend on r: issued before it, they fill the Newton steps' SFPMAD latencies
-        // (y after it on a 32-bit Dest, where the three held constants leave no LReg for it).
+        // (y after it on a 32-bit Dest, where the held constants leave no LReg for it).
         sfpi::vInt q_exp = sfpi::exexp(q);
         sfpi::vFloat y;
         if constexpr (!is_fp32_dest_acc_en) {
@@ -833,7 +837,7 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, sfpi::vFloat k
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
         r = k0;                              // 8.361816406e-03f
-        r = r * f + sfpi::vConstFloatPrgm3;  // 4.177856445e-02f
+        r = r * f + 4.177856445e-02f;  // fp16-exact: one SFPLOADI
         s = f * f;  // hide SFPMAD latency
         r = r * f + sfpi::vConstFloatPrgm2;
         c0 = 0.5f;
@@ -922,7 +926,6 @@ void sine_init() {
     sfpi::vConstFloatPrgm1 = -0x1.0b4612p-33f;
 
     sfpi::vConstFloatPrgm2 = FRAC_1_PI;
-    sfpi::vConstFloatPrgm3 = 12582912.0f;  // 1.5*2^23 rounding bias
 }
 
 template <bool APPROXIMATION_MODE>
@@ -933,7 +936,6 @@ void cosine_init() {
     sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
 
     sfpi::vConstFloatPrgm2 = FRAC_1_PI;
-    sfpi::vConstFloatPrgm3 = 0.5f;
 }
 
 template <bool APPROXIMATION_MODE>
@@ -944,7 +946,6 @@ void tangent_init() {
     sfpi::vConstFloatPrgm1 = -0x1.0b4612p-34f;
 
     sfpi::vConstFloatPrgm2 = FRAC_2_PI;
-    sfpi::vConstFloatPrgm3 = 12582912.0f;  // 1.5*2^23 rounding bias
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
@@ -954,7 +955,6 @@ void cosh_init() {
     if constexpr (is_fp32_dest_acc_en) {
         sfpi::vConstFloatPrgm1 = -0.693145752f;   // -ln(2)_hi
         sfpi::vConstFloatPrgm2 = 4.99999851e-1f;  // c2
-        sfpi::vConstFloatPrgm3 = 1.66664720e-1f;  // c3
     } else {
         sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
         sfpi::vConstFloatPrgm2 = 0.500122011f;          // c2
@@ -971,7 +971,6 @@ void sinh_init() {
     } else {
         sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
         sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
-        sfpi::vConstFloatPrgm3 = 4.177856445e-02f;      // c2
     }
 }
 
