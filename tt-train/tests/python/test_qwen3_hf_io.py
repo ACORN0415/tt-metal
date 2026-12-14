@@ -31,7 +31,7 @@ from ttml.models.qwen3 import (
     hf_layout,
     load_from_safetensors,
 )
-from ttml.models.qwen3.safetensors_loader import _check_checkpoint
+from ttml.models.qwen3.hf_format import _check_checkpoint
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -245,10 +245,10 @@ def test_kv_head_mismatch_is_refused_not_zero_padded(tmp_path, expect_error):
 @pytest.mark.requires_device
 def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch, expect_error):
     """Negative control: skipping Q/K RoPE unpermute fails the ULP bound."""
-    import ttml.models.qwen3.safetensors_loader as qwen3_loader
+    import ttml.models.qwen3.hf_format as qwen3_hf_format
 
     ids, expected = hf_qwen3(tmp_path, tied=False)
-    monkeypatch.setattr(qwen3_loader, "unpermute_proj_rows", lambda w, _heads: w)
+    monkeypatch.setattr(qwen3_hf_format, "unpermute_proj_rows", lambda w, _heads: w)
     model = Qwen3(ttml_config(tied=False))
     load_from_safetensors(model, tmp_path, model.config)
     model.eval()

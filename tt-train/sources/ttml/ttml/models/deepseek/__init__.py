@@ -24,7 +24,7 @@ from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, Li
 
 from .. import RunnerType, memory_efficient_runner
 from ..llama.autograd_ops import SliceLastDim
-from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors
+from .hf_format import hf_layout, hf_spec, load_from_safetensors
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 

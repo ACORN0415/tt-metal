@@ -24,7 +24,7 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors
+from .hf_format import hf_layout, hf_spec, load_from_safetensors
 
 
 @dataclass(frozen=True)

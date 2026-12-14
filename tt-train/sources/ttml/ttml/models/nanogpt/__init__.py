@@ -27,7 +27,7 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import (
+from .hf_format import (
     hf_layout,
     hf_spec,
     load_from_safetensors,
