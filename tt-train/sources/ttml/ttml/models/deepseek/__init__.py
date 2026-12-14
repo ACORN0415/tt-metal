@@ -79,11 +79,11 @@ class DeepSeekConfig:
     use_tp: bool = False
 
     def hf_layout(self, parameter_names=None):
-        """Not available yet; raises ``NotImplementedError``."""
+        """The HF ``DeepseekV3ForCausalLM`` layout for a ``DeepSeek`` built from this config."""
         return hf_layout(self, parameter_names)
 
     def hf_spec(self, parameter_names=None):
-        """Not available yet; raises ``NotImplementedError``."""
+        """The HF ``DeepseekV3ForCausalLM`` conversion spec for a ``DeepSeek`` built from this config."""
         return hf_spec(self, parameter_names)
 
 
@@ -116,6 +116,9 @@ class DeepSeek(AbstractModuleBase):
             self.head = LinearLayer(config.dim, self.padded_vocab_size, has_bias=False)
 
         self.tok_emb = Embedding(self.padded_vocab_size, config.dim)
+        # Canonical arrays and HF exports omit tile-padding rows beyond vocab_size.
+        self.head.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
+        self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         rope_params = ttml.ops.rope.build_rope_params(config.max_seq_len, config.qk_rope_head_dim, config.rope_theta)
 
@@ -207,11 +210,11 @@ class DeepSeek(AbstractModuleBase):
         return [b.ffn for b in self.blocks if isinstance(b.ffn, MoE)]
 
     def hf_layout(self, parameter_names=None):
-        """Not available yet; raises ``NotImplementedError``."""
+        """The HF ``DeepseekV3ForCausalLM`` layout for this model."""
         return hf_layout(self.config, parameter_names)
 
     def hf_spec(self, parameter_names=None):
-        """Not available yet; raises ``NotImplementedError``."""
+        """The HF ``DeepseekV3ForCausalLM`` conversion spec for this model."""
         return hf_spec(self.config, parameter_names)
 
 

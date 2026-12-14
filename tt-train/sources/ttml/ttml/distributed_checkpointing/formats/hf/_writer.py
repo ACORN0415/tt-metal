@@ -184,7 +184,8 @@ def _validate_export(
         MODEL_PREFIX,
     )
     seen_primary = _resolve_layout_primaries(layout, name_to_primary, missing_msg=f"the {source} has no parameters")
-    _refuse_unmapped(entries, seen_primary, caller=caller)
+    required_params = {key for key, entry in entries.items() if entry.role == "param"}
+    _refuse_unmapped(required_params, seen_primary, caller=caller)
     stored: set[np.dtype] = set()
     for name, held in layout.items():
         info = entries[name_to_primary[name]]
@@ -497,18 +498,19 @@ def export(
     _check_rank_zero("export")
     check_spec_kind(model, spec)
     check_fsdp_resharded(model)
-    live_params = [live for live in collect_model(model) if live.info.role == "param"]
-    infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in live_params}
+    live_tensors = [live for live in collect_model(model) if live.info.role in ("param", "buffer")]
+    infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in live_tensors}
+    param_names = tuple(key for key, info in infos.items() if info.role == "param")
     resolved = (
-        resolve_spec(model, tuple(infos))
+        resolve_spec(model, param_names)
         if spec is None
-        else resolve_spec(spec, tuple(infos), fallback_patch_owner=model)
+        else resolve_spec(spec, param_names, fallback_patch_owner=model)
     )
     written = _validate_export(resolved.layout, infos, dtype, source="model", caller="export")
     ordered = _order_layout(resolved.layout)
     resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
     return write(
-        _canonical_parameters_from_live(live_params, names=ordered),
+        _canonical_parameters_from_live(live_tensors, names=ordered),
         ordered,
         out_dir,
         dtype=written,
@@ -540,17 +542,18 @@ def export_from_checkpoint(
     """
     _check_rank_zero("export_from_checkpoint")
     index = read_index(str(ckpt_dir))
-    params = {
+    entries = {
         key[len(MODEL_PREFIX) :]: entry
         for key, entry in index.entries.items()
-        if key.startswith(MODEL_PREFIX) and entry.role == "param"
+        if key.startswith(MODEL_PREFIX) and entry.role in ("param", "buffer")
     }
-    resolved = resolve_spec(spec, tuple(params))
-    written = _validate_export(resolved.layout, params, dtype, source="checkpoint", caller="export_from_checkpoint")
+    param_names = tuple(key for key, entry in entries.items() if entry.role == "param")
+    resolved = resolve_spec(spec, param_names)
+    written = _validate_export(resolved.layout, entries, dtype, source="checkpoint", caller="export_from_checkpoint")
     ordered = _order_layout(resolved.layout)
     resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
     return write(
-        _iter_canonical_from_index(str(ckpt_dir), index, role="param", names=ordered),
+        _iter_canonical_from_index(str(ckpt_dir), index, role=None, names=ordered),
         ordered,
         out_dir,
         dtype=written,

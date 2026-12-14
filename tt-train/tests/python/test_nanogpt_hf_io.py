@@ -571,17 +571,3 @@ def test_load_hf_error_paths_and_left_at_init(tmp_path, expect_error):
         hf.load(model, bad_dir, spec=bad_layout)
     assert np.array_equal(model.parameters()["NanoGPT/ln_f_gamma"].to_numpy(ttnn.DataType.FLOAT32), before_gamma_atomic)
     assert np.array_equal(model.parameters()["NanoGPT/fc/weight"].to_numpy(ttnn.DataType.FLOAT32), before_fc)
-
-
-def test_deepseek_has_no_hf_io_and_says_what_to_use(expect_error):
-    from ttml.models import deepseek
-
-    for call in (
-        lambda: deepseek.hf_layout(deepseek.DeepSeekConfig()),
-        lambda: deepseek.DeepSeekConfig().hf_layout(),
-        lambda: deepseek.hf_spec(deepseek.DeepSeekConfig()),
-        lambda: deepseek.DeepSeekConfig().hf_spec(),
-        lambda: deepseek.load_from_safetensors(None, "dir"),
-    ):
-        with expect_error(NotImplementedError, "ttml.distributed_checkpointing"):
-            call()

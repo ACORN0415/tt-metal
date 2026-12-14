@@ -11,7 +11,10 @@ model-specific checkpoint rules (name normalization, tied-embedding pairs, ignor
 and export ``config.json`` patching). The spec is built from the model's config, so it serves both live models and
 offline DCP checkpoints.
 
-Currently scoped to 1-D and 2-D dense parameter tensors (held in TTML as rank >= 2 tensors with unit leading dims).
+Currently scoped to 1-D and 2-D dense tensors (held in TTML as rank >= 2 tensors with unit leading dims, or as
+``stacked=True`` tensors with ``len(tensors)`` identical blocks stacked along dim 0, such as expert-parallel MoE
+weights). Both parameters (``role == "param"``) and buffers mapped by ``layout`` (``role == "buffer"``, e.g. a MoE
+router's ``e_score_correction_bias``) are supported.
 """
 
 from __future__ import annotations
@@ -136,18 +139,25 @@ class HfTensor:
 
 @dataclass(frozen=True)
 class HfTensors:
-    """The HF tensors one TTML parameter holds as blocks, in order, and how their rows are laid out. 2-D tensors stack
-    as rows (a fused ``[q; k; v]`` weight); 1-D tensors sit side by side in one row (a fused ``[k | v]`` bias)."""
+    """The HF tensors one TTML parameter or buffer holds as blocks, in order, and how they are laid out.
+
+    By default (``stacked=False``), 2-D tensors stack as rows (a fused ``[q; k; v]`` weight) and 1-D tensors sit side
+    by side in one row (a fused ``[k | v]`` bias). With ``stacked=True``, tensors of identical ``block_shape`` stack
+    along dim 0 of a rank >= 3 tensor (e.g. expert-parallel MoE weights of shape ``(D, 1, rows, cols)``)."""
 
     tensors: tuple[HfTensor, ...]
     # HF blocks -> TTML parameter blocks of the same shapes; None when the parameter holds them as HF does.
     from_hf: BlockTransform | None = None
     # TTML parameter blocks -> HF blocks: the inverse of `from_hf`.
     to_hf: BlockTransform | None = None
+    # Stack identical-shape blocks along dim 0 instead of concatenating along rows/columns.
+    stacked: bool = False
 
     def __post_init__(self) -> None:
         tensors = tuple(self.tensors)
         object.__setattr__(self, "tensors", tensors)
+        if not isinstance(self.stacked, bool):
+            raise TypeError(f"HfTensors.stacked must be bool, got {type(self.stacked).__name__}")
         if not tensors:
             raise ValueError("HfTensors requires at least one HfTensor")
         for tensor in tensors:
@@ -161,7 +171,10 @@ class HfTensors:
             raise TypeError(f"{[t.name for t in tensors]}: from_hf and to_hf must be callable")
         if len({len(t.shape) for t in tensors}) > 1:
             raise ValueError(f"{[t.name for t in tensors]}: a parameter holds 1-D or 2-D tensors, not both")
-        if not self.is_row_vector and len({t.cols for t in tensors}) > 1:
+        if self.stacked:
+            if len({t.block_shape for t in tensors}) > 1:
+                raise ValueError(f"{[t.name for t in tensors]}: stacked HF tensors must share one block_shape")
+        elif not self.is_row_vector and len({t.cols for t in tensors}) > 1:
             raise ValueError(f"{[t.name for t in tensors]}: 2-D tensors stacked by rows must share one column count")
 
     @property
@@ -171,7 +184,10 @@ class HfTensors:
 
     @property
     def expected_2d_shape(self) -> tuple[int, int]:
-        """The 2-D canonical shape ``(rows, cols)`` this parameter must hold."""
+        """The 2-D canonical shape ``(rows, cols)`` this parameter (or each slice when ``stacked=True``) must hold."""
+        if self.stacked:
+            first = self.tensors[0]
+            return (1, first.shape[0]) if self.is_row_vector else (first.rows, first.cols)
         if self.is_row_vector:
             return 1, sum(tensor.shape[0] for tensor in self.tensors)
         return sum(tensor.rows for tensor in self.tensors), self.tensors[0].cols
@@ -344,13 +360,11 @@ class HfSpec:
 
 
 class HfSpecProvider(Protocol):
-    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec:
-        ...
+    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
 
 
 class HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
-        ...
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]: ...
 
 
 HfSpecLike = (
@@ -446,6 +460,16 @@ def check_canonical_shape(
     """Validate a parameter's canonical shape against *held* before anything is written."""
     shape = tuple(int(dim) for dim in canonical_shape)
     expected = held.expected_2d_shape
+    if held.stacked:
+        if allow_row_padding:
+            raise ValueError(f"{name}: allow_row_padding is not supported for stacked tensors")
+        n_slices = len(held.tensors)
+        if len(shape) < 3 or shape[0] != n_slices or any(dim != 1 for dim in shape[1:-2]) or shape[-2:] != expected:
+            raise RuntimeError(
+                f"{name}: canonical shape {tuple(canonical_shape)} does not match expected stacked "
+                f"({n_slices}, ..., {expected[0]}, {expected[1]})"
+            )
+        return
     if len(shape) < 2:
         raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
     if len(shape) > 2:
@@ -472,21 +496,39 @@ def _normalize_transform_blocks(blocks: Any, *, names: list[str], fn_name: str, 
     return materialized
 
 
+def _promote_blocks(blocks: list[np.ndarray]) -> list[np.ndarray]:
+    try:
+        np.result_type(*(block.dtype for block in blocks))
+        return blocks
+    except TypeError:
+        float_dtypes = set(HF_FLOAT_DTYPES.values())
+        native_dtypes = [b.dtype if b.dtype.byteorder in ("=", "|") else b.dtype.newbyteorder("=") for b in blocks]
+        if all(dt in float_dtypes or np.issubdtype(dt, np.floating) for dt in native_dtypes):
+            # Mixed float16 + bfloat16 have no common numpy dtype; promote to the smallest lossless float dtype.
+            target = np.result_type(np.float32, *(dt for dt in native_dtypes if dt != _BF16))
+            return [block.astype(target) for block in blocks]
+        raise
+
+
 def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
     """The HF tensors one parameter holds, from its canonical values: the inverse of :func:`assemble_hf_tensors`.
-    *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly the tensors'
-    elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from its one row.
-    Each tensor is a copy, never a view of *array*."""
+    *array* is ``[rows, cols]`` (or ``[1, 1, rows, cols]``; or ``[D, ..., rows, cols]`` when ``held.stacked``) and
+    must have exactly the tensors' elements: a canonical array carries no vocab padding. 2-D tensors are cut from its
+    rows, 1-D ones from its one row (or dim 0 slices when stacked). Each tensor is a copy, never a view of *array*."""
     names = [tensor.name for tensor in held.tensors]
     array = np.asarray(array)
     check_canonical_shape(str(names), held, array.shape)
-    array = array.reshape(array.shape[-2:])
-    if held.is_row_vector:
-        sizes = [tensor.shape[0] for tensor in held.tensors]
-        blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
+    if held.stacked:
+        array = array.reshape((len(held.tensors), *held.expected_2d_shape))
+        blocks = [array[i].reshape(-1) if held.is_row_vector else array[i] for i in range(len(held.tensors))]
     else:
-        rows = [tensor.rows for tensor in held.tensors]
-        blocks = np.split(array, np.cumsum(rows)[:-1])
+        array = array.reshape(array.shape[-2:])
+        if held.is_row_vector:
+            sizes = [tensor.shape[0] for tensor in held.tensors]
+            blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
+        else:
+            rows = [tensor.rows for tensor in held.tensors]
+            blocks = np.split(array, np.cumsum(rows)[:-1])
     if held.to_hf is not None:
         blocks = _normalize_transform_blocks(
             held.to_hf(*blocks), names=names, fn_name="to_hf", expected=len(held.tensors)
@@ -500,8 +542,9 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
 
 
 def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np.ndarray:
-    """One parameter's canonical ``[rows, cols]`` array from the HF tensors it holds: the inverse of
-    :func:`split_hf_tensors`. *values* maps each tensor's name to its value, which must have the tensor's shape."""
+    """One parameter's canonical array from the HF tensors it holds: the inverse of :func:`split_hf_tensors`.
+    Returns ``[rows, cols]`` (or ``[D, rows, cols]`` when ``held.stacked``). *values* maps each tensor's name to its
+    value, which must have the tensor's shape."""
     names = [tensor.name for tensor in held.tensors]
     blocks = []
     for tensor in held.tensors:
@@ -518,19 +561,14 @@ def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np
     for tensor, block in zip(held.tensors, blocks, strict=True):
         if block.shape != tensor.block_shape:
             raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
+    if held.stacked:
+        blocks = _promote_blocks(blocks)
+        if held.is_row_vector:
+            return np.stack([block.reshape(1, -1) for block in blocks], axis=0)
+        return np.stack(blocks, axis=0)
     if len(blocks) == 1:
         return blocks[0].reshape(1, -1) if held.is_row_vector else blocks[0]
-    try:
-        np.result_type(*(block.dtype for block in blocks))
-    except TypeError:
-        float_dtypes = set(HF_FLOAT_DTYPES.values())
-        native_dtypes = [b.dtype if b.dtype.byteorder in ("=", "|") else b.dtype.newbyteorder("=") for b in blocks]
-        if all(dt in float_dtypes or np.issubdtype(dt, np.floating) for dt in native_dtypes):
-            # Mixed float16 + bfloat16 have no common numpy dtype; promote to the smallest lossless float dtype.
-            target = np.result_type(np.float32, *(dt for dt in native_dtypes if dt != _BF16))
-            blocks = [block.astype(target) for block in blocks]
-        else:
-            raise
+    blocks = _promote_blocks(blocks)
     if held.is_row_vector:
         return np.concatenate([block.reshape(-1) for block in blocks]).reshape(1, -1)
     return np.concatenate(blocks, axis=0)
@@ -544,12 +582,13 @@ def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Seq
     export then cuts the canonical rows at the sizes of the HF tensors *held* names. The layer and the model's HF layout
     set those sizes separately, and if they disagreed the rows would be cut in the wrong places without an error, since
     the total still adds up. So the transform the HF sizes imply for this TP split must be the one dcp has. A parameter
-    of one HF tensor, or one not split over TP along its fused dim, has nothing to reorder and passes.
+    of one HF tensor, a dim-0 stacked parameter (``stacked=True``), or one not split over TP along its fused dim has
+    nothing to reorder and passes.
 
     Raises:
         ValueError: the transform is not the one the HF sizes imply, or those sizes cannot split over the TP shards.
     """
-    if len(held.tensors) < 2:
+    if len(held.tensors) < 2 or held.stacked:
         return
     from ..._errors import LayoutError
     from ..._layouts import fused_segments

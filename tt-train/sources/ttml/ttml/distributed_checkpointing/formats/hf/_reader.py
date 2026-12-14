@@ -28,7 +28,9 @@ from ..._load import (
 from ..._state_dict import (
     LOGICAL_DTYPES,
     MODEL_PREFIX,
+    _named_buffers,
     _python_parameters,
+    _root_name,
     check_canonical_fusion,
     check_label_unchanged,
     collect_model,
@@ -374,17 +376,24 @@ def load(
         raw_params = model.parameters()
         py_names, _ = _python_parameters(model, raw_params)
         param_names = tuple(raw_params)
-        pre_by_name = alias_map(
+        root = _root_name(model, raw_params)
+        buf_names: dict[int, list[str]] = {}
+        for bname, btensor in _named_buffers(model):
+            buf_names.setdefault(id(btensor), []).append(f"{root}/{bname.replace('.', '/')}")
+        pre_entries = [
             (
-                (
-                    f"{MODEL_PREFIX}{fqn}",
-                    tuple(sorted({f"{MODEL_PREFIX}{fqn}", *(f"{MODEL_PREFIX}{n}" for n in py_names.get(id(t), []))})),
-                    fqn,
-                )
-                for fqn, t in raw_params.items()
-            ),
-            MODEL_PREFIX,
-        )
+                f"{MODEL_PREFIX}{fqn}",
+                tuple(sorted({f"{MODEL_PREFIX}{fqn}", *(f"{MODEL_PREFIX}{n}" for n in py_names.get(id(t), []))})),
+                fqn,
+            )
+            for fqn, t in raw_params.items()
+        ]
+        for fqns in buf_names.values():
+            primary_buf = fqns[0]
+            pre_entries.append(
+                (f"{MODEL_PREFIX}{primary_buf}", tuple(sorted(f"{MODEL_PREFIX}{n}" for n in fqns)), primary_buf)
+            )
+        pre_by_name = alias_map(pre_entries, MODEL_PREFIX)
         resolved = resolve_spec(model, param_names) if spec is None else resolve_spec(spec, param_names)
         resolved_canon = canonical_name if canonical_name is not None else resolved.canonical_name
         return (
@@ -449,7 +458,7 @@ def load(
                 if name not in layout:
                     raise ValueError(f"{name}: slice_rows names a parameter not in layout")
                 held = layout[name]
-                if len(held.tensors) != 1 or held.is_row_vector or held.tensors[0].transposed:
+                if len(held.tensors) != 1 or held.is_row_vector or held.tensors[0].transposed or held.stacked:
                     raise ValueError(f"{name}: slice_rows supports only a single non-transposed 2-D HF tensor")
                 if n_rows != held.tensors[0].shape[0]:
                     raise ValueError(
@@ -459,8 +468,8 @@ def load(
             for name in sorted(pad_allowed):
                 if name not in layout:
                     raise ValueError(f"{name}: allow_row_padding names a parameter not in layout")
-                if layout[name].is_row_vector:
-                    raise ValueError(f"{name}: allow_row_padding supports only 2-D parameters")
+                if layout[name].is_row_vector or layout[name].stacked:
+                    raise ValueError(f"{name}: allow_row_padding supports only non-stacked 2-D parameters")
 
             def source(name: str) -> str | None:
                 if name in ckpt.names:
@@ -500,7 +509,12 @@ def load(
             if group.size > 1:
                 dir_label = None if isinstance(directory, HfCheckpoint) else str(Path(directory).resolve())
                 layout_sig = [
-                    (name, [(t.name, t.shape, t.transposed) for t in held.tensors], held.from_hf is not None)
+                    (
+                        name,
+                        [(t.name, t.shape, t.transposed) for t in held.tensors],
+                        held.from_hf is not None,
+                        held.stacked,
+                    )
                     for name, held in layout.items()
                 ]
                 agreement = (
@@ -546,8 +560,9 @@ def load(
 
         def collect_and_validate_model():
             fsdp_states = reshard_fsdp_modules(model)
-            live_params = [lt for lt in collect_model(model) if lt.info.role == "param"]
-            primary_live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in live_params}
+            live_tensors = [lt for lt in collect_model(model) if lt.info.role in ("param", "buffer")]
+            primary_live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in live_tensors}
+            param_keys = {lt.key[len(MODEL_PREFIX) :] for lt in live_tensors if lt.info.role == "param"}
             for name, held in layout.items():
                 lt = primary_live[name]
                 info = lt.info
@@ -557,9 +572,11 @@ def load(
                 check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
                 check_fused_layout(name, held, info.transform, info.tp_split)
                 check_canonical_shape(name, held, info.canonical_shape, allow_row_padding=name in pad_allowed)
-            return fsdp_states, primary_live
+            return fsdp_states, primary_live, param_keys
 
-        fsdp_states, primary_live = _run_phase(group, "validating the model for HF load", collect_and_validate_model)
+        fsdp_states, primary_live, param_keys = _run_phase(
+            group, "validating the model for HF load", collect_and_validate_model
+        )
 
         placed: list[str] = []
         local: set[tuple[int, ...]] = set()
@@ -599,7 +616,7 @@ def load(
                     typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
                     del array
                     canonical_shape = tuple(int(n) for n in info.canonical_shape)
-                    if typed.shape[0] < canonical_shape[-2]:
+                    if not held.stacked and typed.shape[0] < canonical_shape[-2]:
                         typed = np.concatenate(
                             [typed, np.zeros((canonical_shape[-2] - typed.shape[0], typed.shape[1]), typed.dtype)]
                         )
@@ -632,6 +649,6 @@ def load(
         )
     return LoadResult(
         loaded=tuple(seen_primary),
-        left_at_init=tuple(sorted(set(primary_live) - set(seen_primary))),
+        left_at_init=tuple(sorted(param_keys - set(seen_primary))),
         unused=unused,
     )
