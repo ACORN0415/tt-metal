@@ -865,7 +865,7 @@
             "chunk_time_ms": 123
           },
           "@1M": {
-            "throughput_tok_s": 34913,
+            "throughput_tok_s": 36740,
             "ttft_s": 26.33,
             "chunk_time_ms": 139
           }
