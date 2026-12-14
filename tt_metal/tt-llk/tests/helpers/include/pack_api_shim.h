@@ -250,7 +250,7 @@ inline void main_pack_block(const std::uint32_t start_tile_index, const std::uin
     {
         const std::uint32_t pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
 #if PACK_API_SHIM_PR
-        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, PackMode::Default>(tile_index, pack_tile_addr);
+        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, PackMode::Default, false, false>(tile_index, pack_tile_addr);
 #else
         _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, PackMode::Default>(tile_index, pack_tile_addr);
 #endif

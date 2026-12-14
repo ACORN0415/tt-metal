@@ -214,7 +214,7 @@ constexpr bool alt_rmw = dest_sync == DstSync::SyncFull;
 template <bool fp32>
 inline void alt_pack_tile([[maybe_unused]] const std::uint32_t fmt, const std::uint32_t tile, const std::uint32_t addr)
 {
-    _llk_pack_<dest_sync, fp32, ckernel::PackMode::Default>(tile, addr);
+    _llk_pack_<dest_sync, fp32, ckernel::PackMode::Default, false, alt_rmw || !(fp32 && unpack_to_dest)>(tile, addr);
 }
 
 // llk_pack_block's form for the first block after a reconfigure, as it takes it in this kernel (LoFi, no matmul init, no
