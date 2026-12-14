@@ -27,6 +27,9 @@
 #include "ttnn/operations/data_movement/fold/fold.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "ttnn/tensor/host_buffer/functions.hpp"
+#include <algorithm>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -1563,6 +1566,26 @@ bool auto_enable_kernel_folding(
     }
     return enable_folding_.value();
 }
+void keep_unfolded_if_weights_prepared_unfolded(
+    Conv2dConfig& conv_config,
+    const ttnn::Tensor& weight_tensor,
+    uint32_t in_channels,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride) {
+    // Weights prepared on device (e.g. by prepare_conv_weights() without folding) have
+    // in_channels * kh * kw logical rows.  If so, the automatic host stem fold must not fold the input either.
+    if (conv_config.enable_kernel_stride_folding.has_value() || !ttnn::is_device_tensor(weight_tensor)) {
+        return;
+    }
+    if (kernel_size[0] <= stride[0] && kernel_size[1] <= stride[1]) {
+        return;  // kernel == stride folding keeps its existing behaviour
+    }
+    const auto& shape = weight_tensor.logical_shape();
+    if (shape.rank() == 4 && shape[2] == in_channels * kernel_size[0] * kernel_size[1]) {
+        conv_config.enable_kernel_stride_folding = false;
+    }
+}
+
 Tensor fold_input_tensor_if_required(
     const ttnn::Tensor& input_tensor,
     MeshDevice* device,
@@ -1576,6 +1599,19 @@ Tensor fold_input_tensor_if_required(
     std::array<uint32_t, 4>& padding_n4,
     bool& mm_conv,
     Conv2dConfig& conv_config) {
+    // Stem-style convs (host row-major input, kernel > stride, few channels): fold on the host (space-to-depth),
+    // turning e.g. 3x3/s2 on 3 channels into 2x2/s1 on 12.  ttsim, 20-core grid: YOLOv8n stem 3->16@320
+    // 591,527 -> 165,888 clocks; 16/32/64 input channels 2.2x/2.0x/1.08x; 128 channels got slower, hence the cap.
+    if (!conv_config.enable_kernel_stride_folding.has_value() && !ttnn::is_device_tensor(input_tensor) &&
+        input_tensor.layout() == Layout::ROW_MAJOR && (stride[0] > 1 || stride[1] > 1) &&
+        (kernel_size[0] > stride[0] || kernel_size[1] > stride[1]) && dilation[0] == 1 && dilation[1] == 1 &&
+        in_channels <= 64 && (input_height + padding_n4[0] + padding_n4[1]) % stride[0] == 0 &&
+        (input_width + padding_n4[2] + padding_n4[3]) % stride[1] == 0) {
+        const char* env = std::getenv("TT_CONV_HOST_STEM_FOLD");
+        if (env == nullptr || std::string_view(env) != "0") {
+            conv_config.enable_kernel_stride_folding = true;
+        }
+    }
     // Conv DRAM would fold the input tensor, but conv_config.enable_kernel_stride_folding would still be true as
     // weights also need to be folded.
     conv_config.enable_kernel_stride_folding = auto_enable_kernel_folding(
@@ -1613,6 +1649,64 @@ Tensor fold_input_tensor_if_required(
     return input_tensor;
 }
 
+// Space-to-depth on a host NHWC row-major tensor, same layout as ttnn::fold:
+// out[n, y, x, (dy * sw + dx) * C + c] = pad(in)[n, y * sh + dy, x * sw + dx, c].
+ttnn::Tensor fold_host_input_nhwc(
+    const ttnn::Tensor& tensor,
+    std::array<uint32_t, 2> stride,
+    std::array<uint32_t, 4> padding_n4,
+    uint32_t batch_size,
+    uint32_t input_height,
+    uint32_t input_width,
+    uint32_t in_channels) {
+    const uint32_t sh = stride[0], sw = stride[1];
+    const uint32_t pt = padding_n4[0], pl = padding_n4[2];
+    const uint32_t hp = input_height + padding_n4[0] + padding_n4[1];
+    const uint32_t wp = input_width + padding_n4[2] + padding_n4[3];
+    TT_FATAL(hp % sh == 0 && wp % sw == 0, "Padded input ({}x{}) must be divisible by stride", hp, wp);
+    const uint32_t oh = hp / sh, ow = wp / sw, oc = in_channels * sh * sw;
+    const ttnn::Shape output_shape({batch_size, oh, ow, oc});
+    auto fold = [&]<typename T>() {
+        auto out = tensor.host_storage().buffer().transform(
+            [&](const tt::tt_metal::HostBuffer& in_buf) {
+                auto in = tt::tt_metal::host_buffer::get_as<T>(in_buf);
+                std::vector<T> o(output_shape.volume(), T(0));
+                for (uint32_t n = 0; n < batch_size; n++) {
+                    for (uint32_t y = 0; y < oh; y++) {
+                        for (uint32_t dy = 0; dy < sh; dy++) {
+                            const int64_t iy = (int64_t)y * sh + dy - pt;
+                            if (iy < 0 || iy >= (int64_t)input_height) {
+                                continue;
+                            }
+                            for (uint32_t x = 0; x < ow; x++) {
+                                for (uint32_t dx = 0; dx < sw; dx++) {
+                                    const int64_t ix = (int64_t)x * sw + dx - pl;
+                                    if (ix < 0 || ix >= (int64_t)input_width) {
+                                        continue;
+                                    }
+                                    const uint64_t src = (((uint64_t)n * input_height + iy) * input_width + ix) * in_channels;
+                                    const uint64_t dst =
+                                        (((uint64_t)n * oh + y) * ow + x) * oc + (uint64_t)(dy * sw + dx) * in_channels;
+                                    std::copy_n(in.begin() + src, in_channels, o.begin() + dst);
+                                }
+                            }
+                        }
+                    }
+                }
+                return tt::tt_metal::HostBuffer(std::move(o));
+            },
+            tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+            std::move(out),
+            tt::tt_metal::TensorSpec(
+                output_shape,
+                tt::tt_metal::TensorLayout(tensor.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            tensor.tensor_topology()));
+    };
+    return tensor.dtype() == DataType::FLOAT32 ? fold.template operator()<float>() : fold.template operator()<bfloat16>();
+}
+
+
 ttnn::Tensor fold_tensor(
     const ttnn::Tensor& tensor,
     MeshDevice* device,
@@ -1627,6 +1721,17 @@ ttnn::Tensor fold_tensor(
     TT_FATAL(
         stride[0] <= kernel_size[0] && stride[1] <= kernel_size[1],
         "Conv2D kernel stride folding: Stride must be less than or equal to kernel size");
+
+    // Host row-major input (typically the image fed to a stem conv): fold on the host before uploading.
+    // Folding a 320x320x3 image on device cost ~4x the stem conv itself on a 20-core grid (ttsim clocks).
+    if (!ttnn::is_device_tensor(tensor) && tensor.layout() == Layout::ROW_MAJOR &&
+        (tensor.dtype() == DataType::BFLOAT16 || tensor.dtype() == DataType::FLOAT32) &&
+        tensor.logical_shape().volume() == (uint64_t)batch_size * input_height * input_width * in_channels) {
+        return ttnn::to_device(
+            fold_host_input_nhwc(tensor, stride, padding_n4, batch_size, input_height, input_width, in_channels),
+            device,
+            ttnn::DRAM_MEMORY_CONFIG);
+    }
 
     // Move to device if needed
     ttnn::Tensor tensor_on_device = tensor;

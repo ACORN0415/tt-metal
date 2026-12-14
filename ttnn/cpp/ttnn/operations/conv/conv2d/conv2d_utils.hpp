@@ -268,6 +268,14 @@ Conv2dConfig determine_conv_config_for_auto_shard(
 
 ttnn::Shape flatten_4d_shape(const ttnn::Shape& input_shape);
 
+// Disables the automatic host stem fold when device weights were prepared without folding.
+void keep_unfolded_if_weights_prepared_unfolded(
+    Conv2dConfig& conv_config,
+    const ttnn::Tensor& weight_tensor,
+    uint32_t in_channels,
+    std::array<uint32_t, 2> kernel_size,
+    std::array<uint32_t, 2> stride);
+
 // True when an auto-sharded matmul (1x1) conv should run on the interleaved input instead of sharding it.
 bool conv_mm_runs_interleaved(
     bool auto_shard,

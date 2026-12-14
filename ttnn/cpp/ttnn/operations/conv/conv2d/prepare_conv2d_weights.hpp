@@ -30,6 +30,9 @@ bool is_valid_device_conv_bias(
 
 // Converts convolution weights to interleaved MM layout [1, 1, KhKwCi, Co] and tilizes
 // Returns a new tensor with layout=Tile
+// Host weights [Co, Ci, Kh, Kw] -> folded [Co, Ci*sh*sw, ceil(Kh/sh), ceil(Kw/sw)] matching fold_tensor()'s input folding.
+Tensor fold_conv_weights_for_stride(const Tensor& conv_weight_tensor, std::array<uint32_t, 2> stride);
+
 Tensor convert_conv_weight_tensor_to_interleaved_mm_layout(
     const Tensor& conv_weight_tensor, std::optional<DataType> output_dtype = std::nullopt);
 

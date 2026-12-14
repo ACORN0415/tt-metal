@@ -64,6 +64,7 @@ Result conv2d_L1(
     // Store the original stride size for weight folding
     auto orig_stride = stride;
 
+    keep_unfolded_if_weights_prepared_unfolded(conv_config, weight_tensor, in_channels, kernel_size, stride);
     auto input_tensor = fold_input_tensor_if_required(
         input_tensor_,
         device,
@@ -731,7 +732,7 @@ public:
 // Conv2dConfig does not control the final output, but rather the conv2d_L1 function that is called internally.
 Result conv2d_DRAM(
     const ttnn::Tensor& input_tensor,
-    const ttnn::Tensor& weight_tensor,
+    const ttnn::Tensor& weight_tensor_arg,
     MeshDevice* device,
     uint32_t in_channels,
     uint32_t out_channels,
@@ -754,14 +755,17 @@ Result conv2d_DRAM(
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
     bool mm_conv = use_matmul_for_1x1_conv(kernel_size, stride, padding_n4, dilation, groups, conv_config);
     // Use weights_dtype from config if set, otherwise use weight tensor's dtype
-    DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor.dtype());
+    DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor_arg.dtype());
     DeviceComputeKernelConfig compute_config =
         compute_config_.value_or(get_conv_default_compute_kernel_config(device, input_tensor.dtype(), weight_dtype));
     TT_FATAL(
         !conv_config.override_output_sharding_config,
         "Conv2D DRAM slicing doesn't support override_output_sharding_config.");
 
+    keep_unfolded_if_weights_prepared_unfolded(conv_config, weight_tensor_arg, in_channels, kernel_size, stride);
     // Fold the input tensor if required - this may update mm_conv after folding
+    const auto pre_fold_stride = stride;
+    const auto pre_fold_kernel = kernel_size;
     ttnn::Tensor input_tensor_on_device = fold_input_tensor_if_required(
         input_tensor,
         device,
@@ -775,6 +779,19 @@ Result conv2d_DRAM(
         padding_n4,
         mm_conv,
         conv_config);
+    // The slices below run conv2d_L1 with the folded shape (stride 1), so conv2d_L1 can no longer fold the weights
+    // itself: it would fold them with stride 1, i.e. not at all, and fail (or mis-compute) whenever kernel != stride
+    // (e.g. 3x3/s2 -> 2x2/s1).  Fold host weights here with the original stride and tell the slices that the
+    // operands are already folded.  Device weights returned by an earlier call were prepared folded already.
+    const bool folded_here = pre_fold_stride != stride;
+    std::optional<ttnn::Tensor> pre_folded_weight;
+    if (folded_here && pre_fold_kernel != pre_fold_stride) {
+        if (!is_device_tensor(weight_tensor_arg)) {
+            pre_folded_weight = fold_conv_weights_for_stride(weight_tensor_arg, pre_fold_stride);
+        }
+        conv_config.enable_kernel_stride_folding = false;
+    }
+    const ttnn::Tensor& weight_tensor = pre_folded_weight.has_value() ? pre_folded_weight.value() : weight_tensor_arg;
     if (!is_device_tensor(input_tensor_on_device)) {
         input_tensor_on_device =
             ttnn::operations::core::to_device(input_tensor_on_device, device, ttnn::DRAM_MEMORY_CONFIG);

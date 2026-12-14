@@ -1051,6 +1051,10 @@ static Tensor to_folded_weight_layout(const Tensor& conv_weight_tensor, std::arr
     }
 }
 
+Tensor fold_conv_weights_for_stride(const Tensor& conv_weight_tensor, std::array<uint32_t, 2> stride) {
+    return to_folded_weight_layout(conv_weight_tensor, stride);
+}
+
 void validate_host_conv_weights(const ttnn::Tensor& weight_tensor) {
     TT_FATAL(
         !ttnn::has_storage_type_of(weight_tensor, ttnn::DEVICE_STORAGE_TYPE),
