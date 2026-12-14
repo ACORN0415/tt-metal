@@ -592,6 +592,26 @@ class TestSources:
                 source=lambda n: {"embed": "alt_embed", "head_alias": "head"}.get(n, n),
             )
 
+        # Aliased head key: when head_key is absent and resolves through source to a renamed tensor,
+        # a distinct renamed head is rejected and an identical one is accepted.
+        d_aliased_head = tmp_path / "aliased_head"
+        d_aliased_head.mkdir()
+        save_checkpoint(d_aliased_head, {"embed": emb, "renamed_head_diff": head_diff, "renamed_head_eq": emb.copy()})
+        with HfCheckpoint(d_aliased_head) as ckpt:
+            with expect_error(RuntimeError, "weight_tying=Disabled"):
+                _check_tied_embeddings(
+                    ckpt,
+                    layout,
+                    ("embed", "head"),
+                    source=lambda n: {"head": "renamed_head_diff"}.get(n, n if n in ckpt.names else None),
+                )
+            _check_tied_embeddings(
+                ckpt,
+                layout,
+                ("embed", "head"),
+                source=lambda n: {"head": "renamed_head_eq"}.get(n, n if n in ckpt.names else None),
+            )
+
 
 # ── End-to-end: a synthetic HF checkpoint through the real loader ──
 
@@ -1001,6 +1021,12 @@ class TestSplitHfTensors:
             )
         with expect_error(TypeError, "HfSpec.patch_hf_config must be callable or None"):
             HfSpec(layout={"a": HfTensors((HfTensor("a.weight", (4, 2)),))}, patch_hf_config="not-callable")
+        def patcher(cfg):
+            return cfg
+
+        positional_spec = HfSpec({"a": HfTensors((HfTensor("a.weight", (4, 2)),))}, patcher)
+        assert positional_spec.patch_hf_config is patcher
+        assert positional_spec.canonical_name is None
 
     def test_check_canonical_shape_validation(self, expect_error):
         w = HfTensors((HfTensor("w", (4, 2)),))
@@ -1640,6 +1666,17 @@ class TestLoad:
             hf_format.load(model, d_main, spec={"w": HfTensors((HfTensor("w3d", (4, 2)),))})
         with expect_error(RuntimeError, "stored as I8"):
             hf_format.load(model, d_main, spec={"w": HfTensors((HfTensor("q", (4, 2)),))})
+        # Pre-opened HfCheckpoint(allowed_dtypes=None) must still reject non-float sources (standalone and fused)
+        # before resharding.
+        with HfCheckpoint(d_main, allowed_dtypes=None) as any_ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, any_ckpt, spec={"w": HfTensors((HfTensor("q", (4, 2)),))})
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(
+                    model,
+                    any_ckpt,
+                    spec={"w": HfTensors((HfTensor("w", (4, 2)), HfTensor("q", (4, 2))))},
+                )
 
         # Unmaterialized lazy parameters fail before FSDP resharding.
         orig_py_params = reader_mod._python_parameters

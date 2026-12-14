@@ -204,23 +204,24 @@ def _check_tied_embeddings(
         if (resolved := resolve(tensor.name)) is not None
     }
     embed_src = resolve(embed_key)
-    if head_key not in checkpoint.names or head_key in mapped_sources or embed_src is None:
+    head_src = resolve(head_key)
+    if head_src is None or head_src in mapped_sources or embed_src is None:
         return
-    head_shape = checkpoint.shape(head_key)
+    head_shape = checkpoint.shape(head_src)
     embed_shape = checkpoint.shape(embed_src)
     mismatch = head_shape != embed_shape
     if not mismatch:
         if head_shape and head_shape[0] > _TIED_CHECK_CHUNK_ROWS:
             for start in range(0, head_shape[0], _TIED_CHECK_CHUNK_ROWS):
                 chunk = slice(start, min(start + _TIED_CHECK_CHUNK_ROWS, head_shape[0]))
-                if not _arrays_equal(checkpoint.slice(head_key, chunk), checkpoint.slice(embed_src, chunk)):
+                if not _arrays_equal(checkpoint.slice(head_src, chunk), checkpoint.slice(embed_src, chunk)):
                     mismatch = True
                     break
-        elif not _arrays_equal(checkpoint[head_key], checkpoint[embed_src]):
+        elif not _arrays_equal(checkpoint[head_src], checkpoint[embed_src]):
             mismatch = True
     if mismatch:
         raise RuntimeError(
-            f"the checkpoint ships a {head_key} that differs from {embed_key}, which a "
+            f"the checkpoint ships a {head_src} that differs from {embed_src}, which a "
             "weight-tied model has no parameter for; disable weight tying (e.g. weight_tying=Disabled) to load it."
         )
 
@@ -477,6 +478,10 @@ def load(
             for name, held in layout.items():
                 for tensor in held.tensors:
                     src = resolved_sources[tensor.name]
+                    if (dtype := ckpt.dtype(src)) not in HF_FLOAT_DTYPES:
+                        raise RuntimeError(
+                            f"{src}: stored as {dtype}; only {', '.join(HF_FLOAT_DTYPES)} checkpoints load"
+                        )
                     shape = ckpt.shape(src)
                     if name in row_slices:
                         n_rows = row_slices[name]

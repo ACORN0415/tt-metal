@@ -293,6 +293,7 @@ class HfSpec:
     """
 
     layout: Mapping[str, HfTensors]
+    patch_hf_config: ConfigPatcher | None = None
     canonical_name: Callable[[str], str] | None = None
     aliases: Mapping[str, str] = field(default_factory=dict)
     ignored_key_suffixes: tuple[str, ...] = ()
@@ -302,10 +303,13 @@ class HfSpec:
     #   to enable weight tying or pass aliases={head_key: embed_key}.
     tied_embeddings: tuple[str, str] | None = None
     prepare_load: Callable[[HfCheckpoint, AbstractSet[str], Mapping[str, HfTensors]], HfLoadPlan | None] | None = None
-    patch_hf_config: ConfigPatcher | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "layout", MappingProxyType(_validate_layout(self.layout, source="HfSpec.layout")))
+        if self.patch_hf_config is not None and not callable(self.patch_hf_config):
+            raise TypeError(
+                f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
+            )
         if self.canonical_name is not None and not callable(self.canonical_name):
             raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
         object.__setattr__(self, "aliases", MappingProxyType(_validate_aliases(self.aliases, source="HfSpec.aliases")))
@@ -337,10 +341,6 @@ class HfSpec:
             object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
         if self.prepare_load is not None and not callable(self.prepare_load):
             raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
-        if self.patch_hf_config is not None and not callable(self.patch_hf_config):
-            raise TypeError(
-                f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
-            )
 
 
 class HfSpecProvider(Protocol):
