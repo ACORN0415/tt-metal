@@ -1021,6 +1021,7 @@ class TestSplitHfTensors:
             )
         with expect_error(TypeError, "HfSpec.patch_hf_config must be callable or None"):
             HfSpec(layout={"a": HfTensors((HfTensor("a.weight", (4, 2)),))}, patch_hf_config="not-callable")
+
         def patcher(cfg):
             return cfg
 
