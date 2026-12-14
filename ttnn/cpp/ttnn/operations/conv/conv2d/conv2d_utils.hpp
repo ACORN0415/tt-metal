@@ -268,6 +268,15 @@ Conv2dConfig determine_conv_config_for_auto_shard(
 
 ttnn::Shape flatten_4d_shape(const ttnn::Shape& input_shape);
 
+// True when an auto-sharded matmul (1x1) conv should run on the interleaved input instead of sharding it.
+bool conv_mm_runs_interleaved(
+    bool auto_shard,
+    bool is_mm_conv,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t output_nhw,
+    MeshDevice* device);
+
 std::tuple<ttnn::Tensor, sliding_window::ParallelConfig, sliding_window::ParallelConfig>
 shard_or_reshard_tensor_if_required(
     MeshDevice* device,

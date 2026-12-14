@@ -203,7 +203,7 @@ Result conv2d_L1(
         opt_conv_op_block_config.act_block_h_ntiles,
         input_height,
         input_width,
-        mm_conv && auto_shard,
+        conv_mm_runs_interleaved(auto_shard, mm_conv, in_channels, out_channels, batch_size * output_height * output_width, device),
         out_channels,
         bias_tensor.has_value(),
         conv_config.enable_kernel_stride_folding.value(),

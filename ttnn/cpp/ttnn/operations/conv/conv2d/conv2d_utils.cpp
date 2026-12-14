@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <sys/types.h>
 #include <cstdint>
 #include <optional>
@@ -853,6 +856,43 @@ ttnn::Shape flatten_4d_shape(const ttnn::Shape& input_shape) {
     return ttnn::Shape{1, 1, nhw, channels};
 }
 
+bool conv_mm_runs_interleaved(
+    bool auto_shard,
+    bool is_mm_conv,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t output_nhw,
+    MeshDevice* device) {
+    // Auto-sharded 1x1 convs used to always skip sharding and run the matmul on the interleaved tensor.  That was
+    // faster only for tile-aligned, narrow channels (<= 128 in, both multiples of 32); with unaligned channels
+    // (padding + tilize) or wide inputs, height-sharded matmul was 1.4x-3.4x faster on a 20-core Blackhole grid.
+    // Large activations still stay interleaved: sharding only pays off if a height shard plus the weights fit in
+    // half of the free L1 (the rest is left for circular buffers).
+    // TT_CONV_AUTO_SHARD_POLICY=min_l1 keeps the previous behaviour.
+    if (!(auto_shard && is_mm_conv)) {
+        return false;
+    }
+    const char* policy_env = std::getenv("TT_CONV_AUTO_SHARD_POLICY");
+    if (policy_env != nullptr && std::string_view(policy_env) == "min_l1") {
+        return true;
+    }
+    const bool narrow_aligned = in_channels % tt::constants::TILE_WIDTH == 0 &&
+                                out_channels % tt::constants::TILE_WIDTH == 0 && in_channels <= 128;
+    if (narrow_aligned) {
+        return true;
+    }
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint64_t num_cores = std::max<uint64_t>(1, (uint64_t)grid.x * grid.y);
+    const uint64_t rows_per_core = tt::round_up(tt::div_up(output_nhw, num_cores), tt::constants::TILE_HEIGHT);
+    constexpr uint64_t bytes_per_elem = 2;  // bf16 upper bound
+    const uint64_t shard_bytes =
+        bytes_per_elem * (rows_per_core * ((uint64_t)in_channels + out_channels) + (uint64_t)in_channels * out_channels);
+    // Static capacity, not current free space: prepare_conv_weights() and conv2d() must reach the same decision.
+    const uint64_t l1_capacity =
+        device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    return shard_bytes > l1_capacity / 2;
+}
+
 std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor_if_required(
     MeshDevice* device,
     const ttnn::Tensor& input_tensor_,
@@ -893,7 +933,7 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
 
         // In case we are in auto sharded codepath and convolution maps to matmul
         // Skip sharding of the input tensor and run the matmul out of interleaved tensor.
-        bool auto_shard_mm = auto_shard && is_mm_conv;
+        bool auto_shard_mm = conv_mm_runs_interleaved(auto_shard, is_mm_conv, in_channels, out_channels, batch_size * height * width, device);
         if (input_tensor_on_device) {
             if (is_mm_conv && input_tensor.layout() == Layout::ROW_MAJOR &&
                 parallel_config.shard_scheme != TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -1308,14 +1348,60 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     const core_count_and_size block = get_l1_usage_for_sharding(TensorMemoryLayout::BLOCK_SHARDED, conv_config);
     const core_count_and_size width = get_l1_usage_for_sharding(TensorMemoryLayout::WIDTH_SHARDED, conv_config);
 
-    core_count_and_size& winning_config = height;
-    // Make sure that BS not only has smaller size but provides at least some slicing along the channels.
-    // In case we have BS that would slice the tensor only along the HS conv2d code would fail later on.
-    if (block.total_size < winning_config.total_size && block.core_count >= compute_grid_size.x) {
-        winning_config = block;
+    core_count_and_size winning_config = height;  // copy: assigning block/width must not overwrite `height`
+    // Height sharding keeps the whole weight matrix on every core and splits only the NHW rows, so each core runs
+    // one long matmul with full-width output blocks.  Block/width sharding split the channels too, which shrinks
+    // per-core L1 but costs extra activation multicasts and much smaller matmul blocks.  On a simulated 20-core
+    // Blackhole grid block sharding was up to 7.9x slower than height sharding for the same YOLOv8n layer, while
+    // the old rule picked whichever layout used the least L1.  So: when height sharding fits in L1, use it;
+    // only fall back to the smallest-footprint layout when memory is the constraint.
+    // TT_CONV_AUTO_SHARD_POLICY=min_l1 restores the previous behaviour (for A/B measurements).
+    const char* policy_env = std::getenv("TT_CONV_AUTO_SHARD_POLICY");
+    const bool legacy_min_l1 = policy_env != nullptr && std::string_view(policy_env) == "min_l1";
+    // Static L1 capacity (not current free space) so that prepare_conv_weights() and conv2d() pick the same layout.
+    const uint64_t free_l1 =
+        device.l1_size_per_core() - device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const bool height_fits = height.total_size <= free_l1;
+    // Even with only 4 cores busy (10x10 outputs), height sharding beat block sharding on a 120-core grid; block only
+    // won on a 20-core grid for two such layers, by <1% of the network total, so no core-count exception is made.
+    if (legacy_min_l1 || !height_fits) {
+        // Make sure that BS not only has smaller size but provides at least some slicing along the channels.
+        // In case we have BS that would slice the tensor only along the HS conv2d code would fail later on.
+        if (block.total_size < winning_config.total_size && block.core_count >= compute_grid_size.x) {
+            winning_config = block;
+        }
+        if (width.total_size < winning_config.total_size && !is_mm_conv) {
+            winning_config = width;
+        }
     }
-    if (width.total_size < winning_config.total_size && !is_mm_conv) {
-        winning_config = width;
+    if (std::getenv("TT_CONV_AUTO_SHARD_DEBUG")) {
+        auto name = [](const Conv2dConfig& c) {
+            if (!c.shard_layout.has_value()) {
+                return "none";
+            }
+            switch (c.shard_layout.value()) {
+                case TensorMemoryLayout::HEIGHT_SHARDED: return "HEIGHT";
+                case TensorMemoryLayout::BLOCK_SHARDED: return "BLOCK";
+                case TensorMemoryLayout::WIDTH_SHARDED: return "WIDTH";
+                default: return "other";
+            }
+        };
+        std::fprintf(
+            stderr,
+            "conv auto-shard: in=%ux%ux%u out_c=%u k=%u | height %u/%u block %u/%u width %u/%u free_l1 %llu -> %s\n",
+            input_height,
+            input_width,
+            in_channels,
+            out_channels,
+            kernel_size[0],
+            height.total_size,
+            height.core_count,
+            block.total_size,
+            block.core_count,
+            width.total_size,
+            width.core_count,
+            (unsigned long long)free_l1,
+            name(winning_config.conv_config));
     }
 
     log_trace(
