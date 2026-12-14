@@ -243,7 +243,7 @@ def test_kv_head_mismatch_is_refused_not_zero_padded(tmp_path, expect_error):
 
 
 @pytest.mark.requires_device
-def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch):
+def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch, expect_error):
     """Negative control: skipping Q/K RoPE unpermute fails the ULP bound."""
     import ttml.models.qwen3.safetensors_loader as qwen3_loader
 
@@ -260,5 +260,5 @@ def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch):
     )
     got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(SEQ, -1)[:, :VOCAB]
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, "unpermuted RoPE"):
         assert_within_bf16_ulp(got, expected, "unpermuted RoPE", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0)

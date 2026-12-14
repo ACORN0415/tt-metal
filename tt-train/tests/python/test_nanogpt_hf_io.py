@@ -410,7 +410,7 @@ def test_f16_multishard_checkpoint_loads(tmp_path):
 
 
 @pytest.mark.requires_device
-def test_logits_check_catches_untransposed_conv1d(tmp_path):
+def test_logits_check_catches_untransposed_conv1d(tmp_path, expect_error):
     """Negative control: leaving square c_proj weights untransposed fails the ULP bound."""
     ids, expected = hf_gpt2(tmp_path, tied=True)
     model = NanoGPT(nanogpt_config(tied=True))
@@ -433,7 +433,7 @@ def test_logits_check_catches_untransposed_conv1d(tmp_path):
     )
     got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(POSITIONS, -1)[:, :VOCAB]
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, "untransposed c_proj"):
         assert_within_bf16_ulp(
             got, expected, "untransposed c_proj", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0
         )
