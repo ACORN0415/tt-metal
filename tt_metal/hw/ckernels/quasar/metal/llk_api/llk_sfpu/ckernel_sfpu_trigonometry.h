@@ -734,11 +734,11 @@ inline void calculate_acos() {
     }
 }
 
-// computes exp(abs(x))/4 without overflow. k0, k1 are loop-invariant polynomial constants the caller binds
-// before its row loop, so they stay LReg-resident instead of costing an SFPLOADI pair per row; i_max is 255.
-template <bool is_fp32_dest_acc_en>
+// computes exp(abs(x))/4 without overflow. A 16-bit Dest caller passes k0, k1 and i_max as a vFloat / vInt
+// bound before its row loop, so they stay LReg-resident instead of costing an SFPLOADI per row.
+template <bool is_fp32_dest_acc_en, typename K0 = float, typename K1 = float, typename IMAX = int>
 sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
-    sfpi::vFloat x, sfpi::vFloat k0, sfpi::vFloat k1, sfpi::vInt i_max) {
+    sfpi::vFloat x, K0 k0 = 0.038877178f, K1 k1 = 0.168174848f, IMAX i_max = 255) {
     // j = x * log2(e); i = round(abs(j)); j = (float)i;
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;
     sfpi::vFloat a = sfpi::setsgn(x, 0);
@@ -752,18 +752,18 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
     if constexpr (!is_fp32_dest_acc_en) {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
-        r = k0;          // 0.038877178f
-        r = r * f + k1;  // 0.168174848f
+        r = k0;
+        r = r * f + k1;
         i += 125;
         r = r * f + sfpi::vConstFloatPrgm2;
         r = r * f + 0.999963462f;
 
     } else {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        f = j * k0 + f;                      // f = f - j * ln(2)_lo, k0 = -1.42860677e-6f
+        f = j * -1.42860677e-6f + f;         // f = f - j * ln(2)_lo
 
         r = 1.37805939e-3f;
-        r = r * f + k1;                      // 8.37312452e-3f
+        r = r * f + 8.37312452e-3f;
         r = r * f + 4.16695364e-2f;
         r = r * f + 1.66664720e-1f;
         r = r * f + sfpi::vConstFloatPrgm2;
@@ -788,42 +788,48 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(
 // t = exp(a); cosh(a) = 0.5 * (t + 1/t)
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
-    // Loop-invariant constants held in LRegs (the 32-bit row loop leaves three free); the sign of x is dropped
-    // inside _sfpu_quarter_exp_abs_ (the vUInt8 conversion rounds |j|), so x goes in unmodified.
-    const sfpi::vFloat k0 = is_fp32_dest_acc_en ? -1.42860677e-6f : 0.038877178f;
-    const sfpi::vFloat k1 = is_fp32_dest_acc_en ? 8.37312452e-3f : 0.168174848f;
-    const sfpi::vInt i_max = 255;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x, k0, k1, i_max);
-        // y and q_exp do not depend on r: issued before it, they fill the Newton steps' SFPMAD latencies
-        // (y after it on a 32-bit Dest, where the held constants leave no LReg for it).
-        sfpi::vInt q_exp = sfpi::exexp(q);
-        sfpi::vFloat y;
-        if constexpr (!is_fp32_dest_acc_en) {
-            y = q + q;
-        }
-        sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
-        if constexpr (is_fp32_dest_acc_en) {
-            y = q + q;
-        }
-        r *= 0.125f;
-        v_if(q_exp < 24) { y += r; }
-        v_endif;
+    if constexpr (is_fp32_dest_acc_en) {
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat a = sfpi::setsgn(x, 0);
+            sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(a);
+            sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
+            sfpi::vFloat y = q + q;
+            r *= 0.125f;
+            sfpi::vInt q_exp = sfpi::exexp(q);
+            v_if(q_exp < 24) { y += r; }
+            v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+            sfpi::dst_reg[0] = y;
+            sfpi::dst_reg++;
+        }
+    } else {
+        // Loop-invariant constants held in LRegs; the sign of x is dropped inside _sfpu_quarter_exp_abs_ (the
+        // vUInt8 conversion rounds |j|), so x goes in unmodified.
+        const sfpi::vFloat k0 = 0.038877178f;
+        const sfpi::vFloat k1 = 0.168174848f;
+        const sfpi::vInt i_max = 255;
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x, k0, k1, i_max);
+            // y and q_exp do not depend on r: issued before it, they fill the Newton step's SFPMAD latencies.
+            sfpi::vInt q_exp = sfpi::exexp(q);
+            sfpi::vFloat y = q + q;
+            sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
+            r *= 0.125f;
+            v_if(q_exp < 24) { y += r; }
+            v_endif;
+
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[0] = y;
+            sfpi::dst_reg++;
         }
-
-        sfpi::dst_reg[0] = y;
-        sfpi::dst_reg++;
     }
 }
 
 // computes expm1(abs(x))/4 without overflow
-// k0 is the 16-bit Dest leading coefficient, bound by the caller before its row loop (LReg-resident).
 template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, sfpi::vFloat k0) {
+sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;  // j = x * log2(e)
     sfpi::vFloat a = sfpi::setsgn(x, 0);
     // Rounds the absolute value of j, clamped to [0, 255].
@@ -836,8 +842,8 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, sfpi::vFloat k
     if constexpr (!is_fp32_dest_acc_en) {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
-        r = k0;                              // 8.361816406e-03f
-        r = r * f + 4.177856445e-02f;  // fp16-exact: one SFPLOADI
+        r = 8.361816406e-03f;
+        r = r * f + 4.177856445e-02f;
         s = f * f;  // hide SFPMAD latency
         r = r * f + sfpi::vConstFloatPrgm2;
         c0 = 0.5f;
@@ -874,22 +880,15 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, sfpi::vFloat k
 
 // a = abs(x); t = expm1(a); sinh(a) = 0.5 * (t + t / (t + 1))
 template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x, sfpi::vFloat k0) {
-    sfpi::vFloat q = _sfpu_quarter_expm1_abs_<is_fp32_dest_acc_en>(x, k0);
+sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x) {
+    sfpi::vFloat q = _sfpu_quarter_expm1_abs_<is_fp32_dest_acc_en>(x);
     sfpi::vFloat e = 4.0f * q + 1.0f;
-    sfpi::vInt q_exp;
-    if constexpr (!is_fp32_dest_acc_en) {
-        // Independent of e: fills the SFPMAD latency ahead of the reciprocal.
-        q_exp = sfpi::exexp(q);
-    }
 
     sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(e);
 
     // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x. Since q = t / 4, this is q < 2^-27.
     sfpi::vFloat y = x;
-    if constexpr (is_fp32_dest_acc_en) {
-        q_exp = sfpi::exexp(q);
-    }
+    sfpi::vInt q_exp = sfpi::exexp(q);
     v_if(q_exp >= -27) {
         // t >= 2^25: t + 1 rounds to t, so sinh(abs(x)) = expm1(abs(x)) / 2 = 2q.
         y = q + q;
@@ -905,9 +904,8 @@ sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x, sfpi::vFloat k0) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sinh() {
-    const sfpi::vFloat k0 = 8.361816406e-03f;  // unused on a 32-bit Dest
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat y = _sfpu_sinh_<is_fp32_dest_acc_en>(sfpi::dst_reg[0], k0);
+        sfpi::vFloat y = _sfpu_sinh_<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
 
         if constexpr (!is_fp32_dest_acc_en) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
