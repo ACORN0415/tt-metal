@@ -124,7 +124,7 @@ it is classified differently on different systems.
 | Mochi-1-preview | WH LLMBox, WH Galaxy |
 
 ## Deprecated Models
-These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage).
+These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage). Their last CI results are in [deprecated_models_last_ci_results.md](deprecated_models_last_ci_results.md).
 
 | Model | Systems |
 |-------|---------|
