@@ -10,8 +10,9 @@ using ttml's C++ operations for computation.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import Optional, Literal
+from typing import TYPE_CHECKING, Literal, Optional
 
 import ttnn
 import ttml
@@ -26,7 +27,16 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import load_gpt2_from_safetensors
+from .safetensors_loader import (
+    hf_layout,
+    hf_spec,
+    load_from_safetensors,
+    load_gpt2_from_safetensors,
+    patch_hf_config,
+)
+
+if TYPE_CHECKING:
+    from ttml.distributed_checkpointing.formats.hf import HfSpec, LoadResult
 
 
 @dataclass
@@ -53,6 +63,18 @@ class NanoGPTConfig:
     positional_embedding_type: Literal["trainable", "fixed"] = "trainable"
     experimental: NanoGPTExperimentalConfig = field(default_factory=NanoGPTExperimentalConfig)
 
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of a NanoGPT built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
+
+    def hf_spec(self, parameter_names=None) -> HfSpec:
+        """The HuggingFace conversion spec for a NanoGPT built from this config."""
+        return hf_spec(self, parameter_names)
+
+    def patch_hf_config(self, hf_config: dict) -> None:
+        """Keep a copied GPT-2 ``config.json`` consistent with weights exported from this config."""
+        patch_hf_config(self, hf_config)
+
 
 class NanoGPT(AbstractModuleBase):
     """NanoGPT model implemented in Python using ttml operations."""
@@ -77,6 +99,9 @@ class NanoGPT(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         if config.positional_embedding_type == "trainable":
             self.pos_emb = TrainablePositionalEmbedding(
@@ -153,13 +178,21 @@ class NanoGPT(AbstractModuleBase):
 
         return logits
 
-    def load_from_safetensors(self, safetensors_path: str) -> None:
+    def load_from_safetensors(self, safetensors_path: str | os.PathLike) -> LoadResult:
         """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
 
         Args:
             safetensors_path: Directory holding the .safetensors file(s)
         """
-        load_gpt2_from_safetensors(self, safetensors_path, self.config)
+        return load_gpt2_from_safetensors(self, safetensors_path, self.config)
+
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of this NanoGPT to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
+
+    def hf_spec(self, parameter_names=None) -> HfSpec:
+        """The HuggingFace conversion spec for this NanoGPT."""
+        return hf_spec(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
@@ -178,5 +211,8 @@ __all__ = [
     "NanoGPTConfig",
     "calculate_flops_per_token",
     "create_nanogpt",
+    "hf_layout",
+    "hf_spec",
+    "load_from_safetensors",
     "load_gpt2_from_safetensors",
 ]
