@@ -10,23 +10,78 @@ which HF tensors its rows hold (a fused ``qkv`` parameter holds q, k and v) and 
 model-specific checkpoint rules (name normalization, tied-embedding pairs, ignored non-weight keys, pre-load hooks,
 and export ``config.json`` patching). The spec is built from the model's config, so it serves both live models and
 offline DCP checkpoints.
+
+Currently scoped to 1-D and 2-D dense parameter tensors (held in TTML as rank >= 2 tensors with unit leading dims).
 """
 
 from __future__ import annotations
 
 import operator
+import os
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Iterable, Mapping, Protocol, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Protocol
 
 import ml_dtypes
 import numpy as np
 
+if TYPE_CHECKING:
+    from ._reader import HfCheckpoint
+
+PathLike = str | os.PathLike[str]
+
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 
+# Float dtypes supported in HuggingFace safetensors checkpoints and exports.
+HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
+    {
+        "F32": np.dtype(np.float32),
+        "BF16": _BF16,
+        "F16": np.dtype(np.float16),
+    }
+)
+HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType(
+    {
+        np.dtype(np.float32): "float32",
+        _BF16: "bfloat16",
+        np.dtype(np.float16): "float16",
+    }
+)
+
 # (blocks, one per source) -> blocks of the same shapes.
-BlockTransform = Callable[..., list[np.ndarray]]
+BlockTransform = Callable[..., Sequence[np.ndarray]]
 # Mutate a copied HF config.json dict in place (returning None) or return an updated dict.
 ConfigPatcher = Callable[[dict[str, Any]], dict[str, Any] | None]
+
+
+def _validate_positive_int(value: Any, *, what: str) -> int:
+    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{what} must be int, not bool")
+    try:
+        num = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{what} must be int, got {type(value).__name__}") from None
+    if num <= 0:
+        raise ValueError(f"{what} must be positive, got {num}")
+    return num
+
+
+def _validate_str_iterable(values: Any, *, source: str, item_desc: str = "strings") -> tuple[str, ...]:
+    """Validate *values* as an iterable of non-empty ``str`` items (rejecting bare ``str``/``bytes``)."""
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
+    if not isinstance(values, Iterable):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, got {type(values).__name__}")
+    result: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise TypeError(f"{source} elements must be str, got {type(item).__name__}")
+        if not item:
+            raise ValueError(f"{source} elements must be non-empty strings")
+        result.append(item)
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -44,17 +99,10 @@ class HfTensor:
             raise TypeError(f"HfTensor.name must be str, got {type(self.name).__name__}")
         if not self.name:
             raise ValueError("HfTensor.name must be non-empty")
-        dims: list[int] = []
-        for dim in self.shape:
-            if isinstance(dim, (bool, np.bool_)):
-                raise TypeError(f"{self.name}: HF tensor shape dims must be int, not bool")
-            dims.append(operator.index(dim))
-        shape = tuple(dims)
+        shape = tuple(_validate_positive_int(dim, what=f"{self.name}: HF tensor shape dims") for dim in self.shape)
         object.__setattr__(self, "shape", shape)
         if len(shape) not in (1, 2):
             raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {shape}")
-        if any(dim <= 0 for dim in shape):
-            raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {shape}")
         if self.transposed and len(shape) != 2:
             raise ValueError(f"{self.name}: only a 2-D tensor can be held transposed")
 
@@ -129,23 +177,27 @@ class HfTensors:
         return sum(tensor.rows for tensor in self.tensors), self.tensors[0].cols
 
 
-def _validate_layout(layout: Any, *, source: str) -> None:
-    """Validate that *layout* is a non-empty mapping of ``str -> HfTensors`` with unique HF tensor names."""
+def _validate_layout(layout: Any, *, source: str) -> dict[str, HfTensors]:
+    """Validate that *layout* is a non-empty mapping of non-empty ``str -> HfTensors`` with unique HF tensor names."""
     if not isinstance(layout, Mapping):
         raise TypeError(f"{source} must be a mapping of parameter names to HfTensors, got {type(layout).__name__}")
     if not layout:
         raise ValueError(f"{source} must map at least one parameter")
+    validated: dict[str, HfTensors] = {}
     seen_hf_names: set[str] = set()
     for key, value in layout.items():
         if not isinstance(key, str) or not isinstance(value, HfTensors):
             raise TypeError(
-                f"{source} must map str parameter names to HfTensors, "
-                f"got ({type(key).__name__}, {type(value).__name__})"
+                f"{source} must map str parameter names to HfTensors, got ({type(key).__name__}, {type(value).__name__})"
             )
+        if not key:
+            raise ValueError(f"{source} parameter names must be non-empty strings")
         for tensor in value.tensors:
             if tensor.name in seen_hf_names:
                 raise ValueError(f"duplicate HF tensor name in {source}: {tensor.name}")
             seen_hf_names.add(tensor.name)
+        validated[key] = value
+    return validated
 
 
 def _validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
@@ -164,38 +216,42 @@ def _validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
 
 def _validate_allow_row_padding(names: Any, *, source: str) -> tuple[str, ...]:
     """Validate *names* as an iterable of non-empty ``str`` parameter names (rejecting bare ``str``/``bytes``)."""
-    if isinstance(names, (str, bytes, bytearray)):
-        raise TypeError(f"{source} must be an iterable of parameter names, not {type(names).__name__}")
-    if not isinstance(names, Iterable):
-        raise TypeError(f"{source} must be an iterable of parameter names, got {type(names).__name__}")
-    result: list[str] = []
-    for name in names:
-        if not isinstance(name, str):
-            raise TypeError(f"{source} elements must be str, got {type(name).__name__}")
-        if not name:
-            raise ValueError(f"{source} elements must be non-empty strings")
-        result.append(name)
-    return tuple(result)
+    return _validate_str_iterable(names, source=source, item_desc="parameter names")
 
 
 def _validate_slice_rows(slice_rows: Any, *, source: str) -> dict[str, int]:
-    """Validate *slice_rows* as a mapping of ``str -> positive int`` (rejecting ``bool`` and ``float``)."""
+    """Validate *slice_rows* as a mapping of non-empty ``str -> positive int`` (rejecting ``bool`` and ``float``)."""
     if not isinstance(slice_rows, Mapping):
         raise TypeError(f"{source} must be a mapping of parameter names to int, got {type(slice_rows).__name__}")
     validated: dict[str, int] = {}
     for key, value in slice_rows.items():
         if not isinstance(key, str):
             raise TypeError(f"{source} keys must be str, got {type(key).__name__}")
-        if isinstance(value, (bool, np.bool_)):
-            raise TypeError(f"{source}[{key!r}] must be int, not bool")
-        try:
-            n_rows = operator.index(value)
-        except TypeError:
-            raise TypeError(f"{source}[{key!r}] must be int, got {type(value).__name__}") from None
-        if n_rows <= 0:
-            raise ValueError(f"{key}: slice_rows={n_rows} must be positive")
-        validated[key] = n_rows
+        if not key:
+            raise ValueError(f"{source} keys must be non-empty strings")
+        validated[key] = _validate_positive_int(value, what=f"{source}[{key!r}]")
     return validated
+
+
+def _resolve_layout_primaries(
+    layout: Mapping[str, HfTensors],
+    name_to_primary: Mapping[str, str],
+    *,
+    missing_msg: str,
+) -> dict[str, str]:
+    """Resolve every key in *layout* to its primary model/checkpoint parameter name, refusing missing names and
+    duplicate aliases pointing to the same tied parameter."""
+    if missing := sorted(set(layout) - set(name_to_primary)):
+        raise RuntimeError(f"{missing_msg} {missing}")
+    seen_primary: dict[str, str] = {}
+    for name in layout:
+        primary = name_to_primary[name]
+        if primary in seen_primary:
+            raise ValueError(
+                f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
+            )
+        seen_primary[primary] = name
+    return seen_primary
 
 
 @dataclass(frozen=True)
@@ -209,8 +265,12 @@ class HfLoadPlan:
 
     def __post_init__(self) -> None:
         if self.layout is not None:
-            _validate_layout(self.layout, source="HfLoadPlan.layout")
-        _validate_aliases(self.aliases, source="HfLoadPlan.aliases")
+            object.__setattr__(
+                self, "layout", MappingProxyType(_validate_layout(self.layout, source="HfLoadPlan.layout"))
+            )
+        object.__setattr__(
+            self, "aliases", MappingProxyType(_validate_aliases(self.aliases, source="HfLoadPlan.aliases"))
+        )
         object.__setattr__(
             self,
             "allow_row_padding",
@@ -219,7 +279,7 @@ class HfLoadPlan:
         object.__setattr__(
             self,
             "slice_rows",
-            _validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows"),
+            MappingProxyType(_validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows")),
         )
 
 
@@ -235,35 +295,26 @@ class HfSpec:
     canonical_name: Callable[[str], str] | None = None
     aliases: Mapping[str, str] = field(default_factory=dict)
     ignored_key_suffixes: tuple[str, ...] = ()
-    # (embed_key, head_key) when the model is weight-tied: load() refuses a checkpoint that ships a distinct
-    # head_key tensor, since a tied model has no separate parameter for it.
+    # (embed_key, head_key) for architectures that support weight tying:
+    # - when head_key is unmapped (weight-tied model), load() refuses a checkpoint shipping a distinct head_key;
+    # - when head_key is mapped (untied model) and only head_key is missing while embed_key is present, load() hints
+    #   to enable weight tying or pass aliases={head_key: embed_key}.
     tied_embeddings: tuple[str, str] | None = None
-    prepare_load: Callable[[Any, set[str], Mapping[str, HfTensors]], HfLoadPlan | None] | None = None
+    prepare_load: Callable[[HfCheckpoint, AbstractSet[str], Mapping[str, HfTensors]], HfLoadPlan | None] | None = None
     patch_hf_config: ConfigPatcher | None = None
 
     def __post_init__(self) -> None:
-        _validate_layout(self.layout, source="HfSpec.layout")
+        object.__setattr__(self, "layout", MappingProxyType(_validate_layout(self.layout, source="HfSpec.layout")))
         if self.canonical_name is not None and not callable(self.canonical_name):
             raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
-        _validate_aliases(self.aliases, source="HfSpec.aliases")
-        if isinstance(self.ignored_key_suffixes, (str, bytes, bytearray)):
-            raise TypeError(
-                "HfSpec.ignored_key_suffixes must be a sequence of suffix strings, "
-                f"not {type(self.ignored_key_suffixes).__name__}"
-            )
-        if not isinstance(self.ignored_key_suffixes, Iterable):
-            raise TypeError(
-                "HfSpec.ignored_key_suffixes must be an iterable of suffix strings, "
-                f"got {type(self.ignored_key_suffixes).__name__}"
-            )
-        suffixes: list[str] = []
-        for suffix in self.ignored_key_suffixes:
-            if not isinstance(suffix, str):
-                raise TypeError(f"HfSpec.ignored_key_suffixes elements must be str, got {type(suffix).__name__}")
-            if not suffix:
-                raise ValueError("HfSpec.ignored_key_suffixes elements must be non-empty strings")
-            suffixes.append(suffix)
-        object.__setattr__(self, "ignored_key_suffixes", tuple(suffixes))
+        object.__setattr__(self, "aliases", MappingProxyType(_validate_aliases(self.aliases, source="HfSpec.aliases")))
+        object.__setattr__(
+            self,
+            "ignored_key_suffixes",
+            _validate_str_iterable(
+                self.ignored_key_suffixes, source="HfSpec.ignored_key_suffixes", item_desc="suffix strings"
+            ),
+        )
         if self.tied_embeddings is not None:
             if isinstance(self.tied_embeddings, (str, bytes, bytearray)) or not isinstance(
                 self.tied_embeddings, Sequence
@@ -301,6 +352,20 @@ class HfLayoutProvider(Protocol):
         ...
 
 
+HfSpecLike = (
+    HfSpec
+    | Mapping[str, HfTensors]
+    | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
+    | HfSpecProvider
+    | HfLayoutProvider
+)
+
+_SPEC_KIND_ERROR = (
+    "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
+    "hf_layout(parameter_names); got "
+)
+
+
 def _resolve_config_patch(obj: Any) -> ConfigPatcher | None:
     patch = getattr(obj, "patch_hf_config", None)
     if callable(patch):
@@ -325,7 +390,7 @@ def _coerce_spec(value: Any, *, source: str = "spec", fallback_patch_owner: Any 
     )
 
 
-def check_spec_kind(model: Any, spec: Any) -> None:
+def check_spec_kind(model: Any, spec: HfSpecLike | None) -> None:
     """Fail fast on invalid *spec* or missing model protocol before touching device state."""
     if spec is None:
         if not (callable(getattr(model, "hf_spec", None)) or callable(getattr(model, "hf_layout", None))):
@@ -337,14 +402,11 @@ def check_spec_kind(model: Any, spec: Any) -> None:
         or callable(getattr(spec, "hf_layout", None))
         or callable(spec)
     ):
-        raise TypeError(
-            "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
-            f"hf_layout(parameter_names); got {type(spec).__name__}"
-        )
+        raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
 
 
 def resolve_spec(
-    spec: Any,
+    spec: HfSpecLike,
     parameter_names: tuple[str, ...],
     *,
     fallback_patch_owner: Any = None,
@@ -370,22 +432,43 @@ def resolve_spec(
         return _coerce_spec(spec, source="spec", fallback_patch_owner=fallback_patch_owner)
     if callable(spec):
         return _coerce_spec(spec(parameter_names), source="spec", fallback_patch_owner=fallback_patch_owner)
-    raise TypeError(
-        "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
-        f"hf_layout(parameter_names); got {type(spec).__name__}"
-    )
+    raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
 
 
-def check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:
+def check_canonical_shape(
+    name: str,
+    held: HfTensors,
+    canonical_shape: Sequence[int],
+    *,
+    allow_row_padding: bool = False,
+) -> None:
     """Validate a parameter's canonical shape against *held* before anything is written."""
     shape = tuple(int(dim) for dim in canonical_shape)
+    expected = held.expected_2d_shape
+    if len(shape) < 2:
+        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
     if len(shape) > 2:
         if any(dim != 1 for dim in shape[:-2]):
             raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
         shape = shape[-2:]
-    expected = held.expected_2d_shape
-    if len(shape) != 2 or shape != expected:
-        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
+    rows, cols = shape
+    expected_rows, expected_cols = expected
+    if held.is_row_vector or not allow_row_padding:
+        if shape != expected:
+            raise RuntimeError(
+                f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}"
+            )
+    elif expected_rows > rows or expected_cols != cols:
+        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} cannot hold expected 2-D {expected}")
+
+
+def _normalize_transform_blocks(blocks: Any, *, names: list[str], fn_name: str, expected: int) -> list[np.ndarray]:
+    if isinstance(blocks, (np.ndarray, str, bytes, bytearray)) or not isinstance(blocks, Iterable):
+        raise TypeError(f"{names}: {fn_name} must return a sequence of arrays, got {type(blocks).__name__}")
+    materialized = [np.asarray(block) for block in blocks]
+    if len(materialized) != expected:
+        raise RuntimeError(f"{names}: {fn_name} returned {len(materialized)} blocks, expected {expected}")
+    return materialized
 
 
 def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
@@ -404,9 +487,9 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
         rows = [tensor.rows for tensor in held.tensors]
         blocks = np.split(array, np.cumsum(rows)[:-1])
     if held.to_hf is not None:
-        blocks = held.to_hf(*blocks)
-    if len(blocks) != len(held.tensors):
-        raise RuntimeError(f"{names}: to_hf returned {len(blocks)} blocks, expected {len(held.tensors)}")
+        blocks = _normalize_transform_blocks(
+            held.to_hf(*blocks), names=names, fn_name="to_hf", expected=len(held.tensors)
+        )
     result: dict[str, np.ndarray] = {}
     for tensor, block in zip(held.tensors, blocks, strict=True):
         if block.shape != tensor.block_shape:
@@ -428,9 +511,9 @@ def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np
             raise RuntimeError(f"{tensor.name}: has shape {list(value.shape)}; the model implies {list(tensor.shape)}")
         blocks.append(tensor.to_block(value))
     if held.from_hf is not None:
-        blocks = held.from_hf(*blocks)
-    if len(blocks) != len(held.tensors):
-        raise RuntimeError(f"{names}: from_hf returned {len(blocks)} blocks, expected {len(held.tensors)}")
+        blocks = _normalize_transform_blocks(
+            held.from_hf(*blocks), names=names, fn_name="from_hf", expected=len(held.tensors)
+        )
     for tensor, block in zip(held.tensors, blocks, strict=True):
         if block.shape != tensor.block_shape:
             raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.block_shape}")
@@ -439,9 +522,11 @@ def assemble_hf_tensors(values: Mapping[str, np.ndarray], held: HfTensors) -> np
     try:
         np.result_type(*(block.dtype for block in blocks))
     except TypeError:
-        if all(block.dtype == _BF16 or np.issubdtype(block.dtype, np.floating) for block in blocks):
-            # Mixed float16 + bfloat16 have no common numpy dtype; float32 represents both losslessly.
-            blocks = [block.astype(np.float32) for block in blocks]
+        float_dtypes = set(HF_FLOAT_DTYPES.values())
+        if all(block.dtype in float_dtypes or np.issubdtype(block.dtype, np.floating) for block in blocks):
+            # Mixed float16 + bfloat16 have no common numpy dtype; promote to the smallest lossless float dtype.
+            target = np.result_type(np.float32, *(b.dtype for b in blocks if b.dtype != _BF16))
+            blocks = [block.astype(target) for block in blocks]
         else:
             raise
     if held.is_row_vector:

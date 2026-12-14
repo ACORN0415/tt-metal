@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping, Set as AbstractSet
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -16,9 +17,18 @@ from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
 
 if TYPE_CHECKING:
     from ttml.distributed_checkpointing.formats.hf import HfCheckpoint, HfSpec, HfTensors, LoadResult
+    from ttml.modules import AbstractModuleBase
 
 from .. import WeightTyingType
-from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
+from . import LlamaConfig, compute_swiglu_intermediate_size
+
+__all__ = [
+    "LoadResult",
+    "hf_layout",
+    "hf_spec",
+    "load_from_safetensors",
+    "patch_hf_config",
+]
 
 # Collapsed on read so the layout names each tensor once.
 _NAME_ALIASES = {
@@ -30,7 +40,8 @@ _NAME_ALIASES = {
 _NOT_WEIGHTS = ("rotary_emb.inv_freq",)
 
 # Tying makes these one parameter, so the model keeps whichever name it walks first.
-_TIED_NAMES = ("Llama/fc/weight", "Llama/tok_emb/weight")
+_TIED_SUFFIXES = ("fc/weight", "tok_emb/weight")
+_TIED_NAMES = tuple(f"Llama/{suffix}" for suffix in _TIED_SUFFIXES)
 
 
 def _canonical(name: str) -> str:
@@ -39,32 +50,41 @@ def _canonical(name: str) -> str:
     return stripped if stripped.startswith("lm_head.") else f"model.{stripped}"
 
 
-def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> dict[str, HfTensors]:
+def hf_layout(
+    config: LlamaConfig,
+    parameter_names: Iterable[str] | None = None,
+    root: str = "Llama",
+) -> dict[str, HfTensors]:
     """Map each parameter of a Llama built from *config* to the HF tensors its rows hold, in order.
 
     The one table load and export both read: a fused parameter holds several tensors (``qkv_linear`` q, k and v;
     ``w_gate_up`` gate and up), q and k rows are in TTML's RoPE order, and a tied embedding appears once. Shapes are
     HF's, which a canonical parameter matches: no TP interleave, no vocab padding. No model is needed, so the layout
-    serves a dcp checkpoint as well as a live model. *parameter_names* only decides which of the tied names
-    (``Llama/fc/weight``, ``Llama/tok_emb/weight``) the embedding goes by; when omitted it defaults to
-    ``{"Llama/fc/weight"}`` (``Llama.hf_layout()`` passes the model's own parameter names).
+    serves a dcp checkpoint as well as a live model. *parameter_names* gives the module root prefix and decides which
+    of the tied names (``<root>/fc/weight``, ``<root>/tok_emb/weight``) the embedding goes by; when omitted it defaults
+    to ``root`` and ``<root>/fc/weight`` (``Llama.hf_layout()`` passes the model's own parameter names).
     """
-    if isinstance(parameter_names, (str, bytes)):
+    if isinstance(parameter_names, (str, bytes, bytearray)):
         raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
     from ttml.distributed_checkpointing.formats.hf import HfTensor, HfTensors
 
-    names = set(parameter_names) if parameter_names is not None else {_TIED_NAMES[0]}
+    names = set(parameter_names) if parameter_names is not None else None
+    if names:
+        root = min(names).split("/", 1)[0]
 
     hidden = config.hidden_size
     embedding_shape = (config.vocab_size, hidden)
     layout: dict[str, HfTensors] = {}
     if config.weight_tying == WeightTyingType.Enabled:
-        tied = next((name for name in _TIED_NAMES if name in names), _TIED_NAMES[0])
+        tied = next(
+            (f"{root}/{suffix}" for suffix in _TIED_SUFFIXES if names and f"{root}/{suffix}" in names),
+            f"{root}/{_TIED_SUFFIXES[0]}",
+        )
         layout[tied] = HfTensors((HfTensor("model.embed_tokens.weight", embedding_shape),))
     else:
-        layout["Llama/tok_emb/weight"] = HfTensors((HfTensor("model.embed_tokens.weight", embedding_shape),))
-        layout["Llama/fc/weight"] = HfTensors((HfTensor("lm_head.weight", embedding_shape),))
-    layout["Llama/ln_fc/gamma"] = HfTensors((HfTensor("model.norm.weight", (hidden,)),))
+        layout[f"{root}/tok_emb/weight"] = HfTensors((HfTensor("model.embed_tokens.weight", embedding_shape),))
+        layout[f"{root}/fc/weight"] = HfTensors((HfTensor("lm_head.weight", embedding_shape),))
+    layout[f"{root}/ln_fc/gamma"] = HfTensors((HfTensor("model.norm.weight", (hidden,)),))
 
     # As the model sizes them: GroupedQueryAttention and LlamaMLP.
     head_dim = hidden // config.num_attention_heads
@@ -87,7 +107,7 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
         ]
 
     for layer in range(config.num_hidden_layers):
-        param, hf = f"Llama/blocks/{layer}", f"model.layers.{layer}"
+        param, hf = f"{root}/blocks/{layer}", f"model.layers.{layer}"
         layout[f"{param}/attention_norm/gamma"] = HfTensors((HfTensor(f"{hf}.input_layernorm.weight", (hidden,)),))
         layout[f"{param}/mlp_norm/gamma"] = HfTensors((HfTensor(f"{hf}.post_attention_layernorm.weight", (hidden,)),))
         # Block order is the contract with heads_creation, which reads [Q | K | V].
@@ -116,7 +136,7 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     return layout
 
 
-def _biases(parameter_names: set[str]) -> set[str]:
+def _biases(parameter_names: AbstractSet[str]) -> set[str]:
     """The one exemption from coverage: HF Llama ships no biases, so a model configured with them
     keeps its init values. Read off the model, so a newly biased layer needs no change here;
     ``_check_coverage`` withdraws the exemption for a checkpoint that does ship them."""
@@ -124,7 +144,7 @@ def _biases(parameter_names: set[str]) -> set[str]:
 
 
 def _check_coverage(
-    parameter_names: set[str], layout: Mapping[str, HfTensors], checkpoint_names: frozenset[str]
+    parameter_names: AbstractSet[str], layout: Mapping[str, HfTensors], checkpoint_names: frozenset[str]
 ) -> None:
     """Every parameter must be mapped by *layout* or be a bias the checkpoint does not carry,
     and every layout entry must land. A renamed or newly fused module shows up here instead of as a quietly
@@ -160,7 +180,7 @@ def _check_coverage(
 
 def _prepare_load(
     checkpoint: HfCheckpoint,
-    parameter_names: set[str],
+    parameter_names: AbstractSet[str],
     layout: Mapping[str, HfTensors],
 ) -> None:
     _check_coverage(parameter_names, layout, checkpoint.names)
@@ -189,26 +209,30 @@ def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
         hf_config["head_dim"] = head_dim
 
 
-def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> HfSpec:
+def hf_spec(
+    config: LlamaConfig,
+    parameter_names: Iterable[str] | None = None,
+    root: str = "Llama",
+) -> HfSpec:
     """The HuggingFace conversion spec for a Llama built from *config*."""
     from ttml.distributed_checkpointing.formats.hf import HfSpec
 
-    tied = ("model.embed_tokens.weight", "lm_head.weight") if config.weight_tying == WeightTyingType.Enabled else None
     return HfSpec(
-        layout=hf_layout(config, parameter_names),
+        layout=hf_layout(config, parameter_names, root=root),
         canonical_name=_canonical,
         ignored_key_suffixes=_NOT_WEIGHTS,
-        tied_embeddings=tied,
+        tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
         prepare_load=_prepare_load,
         patch_hf_config=lambda hf_cfg: patch_hf_config(config, hf_cfg),
     )
 
 
-def load_from_safetensors(model: Llama, safetensors_path: str | os.PathLike) -> LoadResult:
+def load_from_safetensors(model: AbstractModuleBase, safetensors_path: str | os.PathLike[str]) -> LoadResult:
     """Load a HuggingFace Llama checkpoint into *model* via ``ttml.distributed_checkpointing.formats.hf.load``.
 
     *safetensors_path* is a directory of .safetensors files holding one complete model, with HF's tensor names.
-    All checks run before any parameter is written, so a failed load leaves the model unchanged.
+    Structural, checkpoint-header, and model-metadata checks run before any parameter is written; per-parameter
+    finiteness and overflow checks run during streaming load (see :func:`hf.load`).
     """
     from ttml.distributed_checkpointing.formats import hf as hf_format
 

@@ -6,16 +6,16 @@
 
 from __future__ import annotations
 
-import os
+from collections.abc import Callable, Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Mapping
+from typing import Any
 
 import numpy as np
 
-from ..._canonical import _check_assign_dtype, _extract_local_shards
-from ..._coordinator import current_group
+from ..._canonical import STORED_FLOAT_DTYPES, _check_assign_dtype, _extract_local_shards
+from ..._coordinator import current_group, state_hash
 from ..._index import alias_map
 from ..._load import (
     _PartialFailureWording,
@@ -36,25 +36,27 @@ from ..._state_dict import (
     reshard_fsdp_modules,
 )
 from ._spec import (
-    HfLayoutProvider,
+    HF_FLOAT_DTYPES,
     HfLoadPlan,
-    HfSpec,
-    HfSpecProvider,
+    HfSpecLike,
     HfTensors,
+    PathLike,
+    _resolve_layout_primaries,
     _validate_aliases,
     _validate_allow_row_padding,
     _validate_slice_rows,
+    _validate_str_iterable,
     assemble_hf_tensors,
+    check_canonical_shape,
     check_fused_layout,
     check_spec_kind,
     resolve_spec,
 )
 
-# Float dtypes a checkpoint may store weights in; anything else (FP8, int8, packed 4-bit) is a quantized checkpoint.
-_FLOAT_DTYPES = ("F32", "BF16", "F16")
-_LOAD_DTYPES = frozenset({"BF16", "F32"})
+SliceKey = slice | int | tuple[slice | int, ...]
+
 _TIED_CHECK_CHUNK_ROWS = 4096
-_TIED_EMBED_KEYS = ("model.embed_tokens.weight", "transformer.wte.weight")
+_DEFAULT_ALLOWED_DTYPES = tuple(HF_FLOAT_DTYPES)
 _HF_LOAD_WORDING = _PartialFailureWording(
     op="hf.load",
     placed_items="parameters were loaded",
@@ -68,13 +70,26 @@ class HfCheckpoint:
     """The tensors in a directory of ``.safetensors`` files, by name. Each tensor is read only when asked for.
 
     *canonical_name* maps a file's tensor name to the name a layout uses (GPT-2's ``transformer.`` prefix, which
-    ``save_pretrained`` adds and the hub files lack, say); two tensors that map to one name are refused."""
+    ``save_pretrained`` adds and the hub files lack, say); two tensors that map to one name are refused.
+    *allowed_dtypes* defaults to ``("F32", "BF16", "F16")`` so quantized checkpoints are refused before reading; pass
+    ``None`` to allow reading any safetensors dtype."""
 
-    def __init__(self, directory: str | os.PathLike, canonical_name: Callable[[str], str] | None = None) -> None:
+    def __init__(
+        self,
+        directory: PathLike,
+        canonical_name: Callable[[str], str] | None = None,
+        *,
+        allowed_dtypes: Collection[str] | None = _DEFAULT_ALLOWED_DTYPES,
+    ) -> None:
         from safetensors import safe_open
 
         if canonical_name is not None and not callable(canonical_name):
             raise TypeError(f"canonical_name must be callable or None, got {type(canonical_name).__name__}")
+        self._allowed_dtypes: tuple[str, ...] | None = (
+            None
+            if allowed_dtypes is None
+            else _validate_str_iterable(allowed_dtypes, source="allowed_dtypes", item_desc="dtype names")
+        )
         dir_path = Path(directory)
         if not dir_path.exists():
             raise FileNotFoundError(f"Checkpoint directory does not exist: {dir_path}")
@@ -106,33 +121,50 @@ class HfCheckpoint:
     def __exit__(self, *exc) -> None:
         self._files.close()
 
-    def shape(self, name: str) -> tuple[int, ...]:
-        """The shape of *name*, from the file header. Raises if it is not stored as a float."""
+    def __contains__(self, name: object) -> bool:
+        return name in self._where
+
+    def _checked_header(self, name: str) -> tuple[Any, str, Any]:
         file, raw = self._where[name]
         header = file.get_slice(raw)
-        if (dtype := header.get_dtype()) not in _FLOAT_DTYPES:
-            raise RuntimeError(f"{raw}: stored as {dtype}; only {', '.join(_FLOAT_DTYPES)} checkpoints load")
+        if self._allowed_dtypes is not None and (dtype := header.get_dtype()) not in self._allowed_dtypes:
+            raise RuntimeError(f"{raw}: stored as {dtype}; only {', '.join(self._allowed_dtypes)} checkpoints load")
+        return file, raw, header
+
+    def dtype(self, name: str) -> str:
+        """The stored safetensors dtype name of *name* (e.g. ``"BF16"``, ``"F32"``, ``"F8_E4M3"``)."""
+        file, raw = self._where[name]
+        return str(file.get_slice(raw).get_dtype())
+
+    def _manifest(self) -> list[tuple[str, str, tuple[int, ...]]]:
+        """Deterministic ``(name, dtype, shape)`` summary of every tensor header for multi-rank agreement."""
+        entries: list[tuple[str, str, tuple[int, ...]]] = []
+        for name in sorted(self._where):
+            file, raw = self._where[name]
+            header = file.get_slice(raw)
+            entries.append((name, str(header.get_dtype()), tuple(int(d) for d in header.get_shape())))
+        return entries
+
+    def shape(self, name: str) -> tuple[int, ...]:
+        """The shape of *name*, from the file header. Raises if its dtype is not in *allowed_dtypes*."""
+        _, _, header = self._checked_header(name)
         return tuple(header.get_shape())
 
-    def slice(self, name: str, key: Any) -> np.ndarray:
+    def slice(self, name: str, key: SliceKey) -> np.ndarray:
         """Read a slice of *name* (e.g. ``slice(0, n)``) without materializing the full tensor."""
-        file, raw = self._where[name]
-        header = file.get_slice(raw)
-        if (dtype := header.get_dtype()) not in _FLOAT_DTYPES:
-            raise RuntimeError(f"{raw}: stored as {dtype}; only {', '.join(_FLOAT_DTYPES)} checkpoints load")
+        _, _, header = self._checked_header(name)
         return np.asarray(header[key])
 
     def __getitem__(self, name: str) -> np.ndarray:
-        file, raw = self._where[name]
-        self.shape(name)
+        file, raw, _ = self._checked_header(name)
         return np.asarray(file.get_tensor(raw))
 
 
 @dataclass(frozen=True)
 class LoadResult:
-    loaded: tuple[str, ...]  # parameters assigned from the checkpoint
-    left_at_init: tuple[str, ...]  # parameters of the model the layout does not map
-    unused: tuple[str, ...]  # checkpoint tensors no parameter reads
+    loaded: tuple[str, ...]  # primary parameter names assigned from the checkpoint
+    left_at_init: tuple[str, ...]  # primary parameters of the model the layout does not map
+    unused: tuple[str, ...]  # checkpoint tensors no parameter reads (excluding ignored_key_suffixes)
 
     def __str__(self) -> str:
         lines = [f"Loaded {len(self.loaded)} parameters."]
@@ -188,7 +220,7 @@ def _check_tied_embeddings(
     if mismatch:
         raise RuntimeError(
             f"the checkpoint ships a {head_key} that differs from {embed_key}, which a "
-            "weight-tied model has no parameter for; load it with weight_tying=Disabled."
+            "weight-tied model has no parameter for; disable weight tying (e.g. weight_tying=Disabled) to load it."
         )
 
 
@@ -196,6 +228,8 @@ def _check_missing_sources(
     checkpoint: HfCheckpoint,
     layout: Mapping[str, HfTensors],
     source: Callable[[str], str | None],
+    *,
+    tied_embeddings: tuple[str, str] | None = None,
 ) -> None:
     """Raise an informative error if any HF tensor required by *layout* is absent from *checkpoint*."""
     missing = {param: [t.name for t in held.tensors if source(t.name) is None] for param, held in layout.items()}
@@ -205,11 +239,33 @@ def _check_missing_sources(
             f"\n  {param}: the checkpoint has no {', '.join(sources)}" for param, sources in missing.items()
         )
         hint = ""
-        if any(embed in checkpoint.names for embed in _TIED_EMBED_KEYS) and all(
-            sources == ["lm_head.weight"] for sources in missing.values()
-        ):
-            hint = "\nA tied checkpoint ships no lm_head.weight; load it with weight_tying=Enabled."
+        if tied_embeddings is not None:
+            embed_key, head_key = tied_embeddings
+            if embed_key in checkpoint.names and all(sources == [head_key] for sources in missing.values()):
+                hint = (
+                    f"\nA tied checkpoint ships no {head_key}; enable weight tying (e.g. weight_tying=Enabled) "
+                    f"or pass aliases={{{head_key!r}: {embed_key!r}}}."
+                )
         raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
+
+
+def _normalize_layout_aliases(
+    layout: Mapping[str, HfTensors],
+    name_to_primary: Mapping[str, str],
+) -> dict[str, HfTensors]:
+    """Map known tied-parameter aliases in *layout* to their primary names (preserving unknown placeholder keys for
+    ``prepare_load``), refusing duplicate aliases that point to the same tied parameter."""
+    normalized: dict[str, HfTensors] = {}
+    seen_primary: dict[str, str] = {}
+    for name, held in layout.items():
+        primary = name_to_primary.get(name, name)
+        if primary in seen_primary:
+            raise ValueError(
+                f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
+            )
+        seen_primary[primary] = name
+        normalized[primary] = held
+    return normalized
 
 
 def _run_phase(group, name: str, fn: Callable[[], Any], note: Callable[[], str | None] | None = None) -> Any:
@@ -219,16 +275,9 @@ def _run_phase(group, name: str, fn: Callable[[], Any], note: Callable[[], str |
 
 def load(
     model: Any,
-    directory: str | os.PathLike | HfCheckpoint,
+    directory: PathLike | HfCheckpoint,
     *,
-    spec: (
-        HfSpec
-        | Mapping[str, HfTensors]
-        | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
-        | HfSpecProvider
-        | HfLayoutProvider
-        | None
-    ) = None,
+    spec: HfSpecLike | None = None,
     canonical_name: Callable[[str], str] | None = None,
     aliases: Mapping[str, str] | None = None,
     allow_row_padding: Collection[str] = (),
@@ -240,33 +289,39 @@ def load(
     ``model.hf_layout(parameter_names)``); pass *spec* to override it (an :class:`HfSpec`, layout mapping, callable,
     or config/provider defining ``hf_spec`` / ``hf_layout``). *directory* may be a path or an already-open
     :class:`HfCheckpoint` (a pre-opened checkpoint keeps its own name normalization, so *canonical_name* cannot be
-    passed alongside it). Each parameter is assembled from its HF tensors (:func:`assemble_hf_tensors`). Parameters
-    named in *allow_row_padding* may have fewer rows than the parameter's canonical shape and are zero-padded up to it
-    (e.g. a checkpoint vocab smaller than ``config.vocab_size``); all other 2-D parameters must match their canonical
-    shape exactly. Parameters named in *slice_rows* take the first ``slice_rows[name]`` rows of a single non-transposed
-    2-D HF tensor (e.g. GPT-2's ``wpe`` cut to ``block_size``). A tensor missing from the files is read under
-    ``aliases[name]`` when given (an untied model's ``lm_head.weight`` from a tied checkpoint's embedding, say).
+    passed alongside it). Each parameter (``role == "param"``) is assembled from its 1-D or 2-D HF tensors
+    (:func:`assemble_hf_tensors`). Parameters named in *allow_row_padding* may have fewer rows than the parameter's
+    canonical shape and are zero-padded up to it (e.g. a checkpoint vocab smaller than ``config.vocab_size``); all
+    other 2-D parameters must match their canonical shape exactly. Parameters named in *slice_rows* take the first
+    ``slice_rows[name]`` rows of a single non-transposed 2-D HF tensor (e.g. GPT-2's ``wpe`` cut to ``block_size``). A
+    tensor missing from the files is read under ``aliases[name]`` when given (an untied model's ``lm_head.weight`` from
+    a tied checkpoint's embedding, say).
 
-    Presence, float dtype, checkpoint shapes, parameter dtypes, fusion layouts, and canonical shapes are all checked
-    before any FSDP reshard or parameter write; ``from_hf`` and finiteness/overflow checks run per-parameter during
-    streaming load (wrapped with partial-load advice on mid-loop failure). Under ``tt-run``, phases are coordinated
-    across ranks so a failure on one rank stops every rank together. A parameter of the model that the layout does not
-    map keeps its value and is reported (a LoRA adapter, say).
+    Argument/spec validation, checkpoint presence, float dtypes, tied-embedding checks, and checkpoint shapes all run
+    before any FSDP reshard. Model-side checks (parameter dtypes, fusion layouts, and canonical shapes) run after FSDP
+    resharding and before clearing ``_cached_shards`` or writing any parameter. ``from_hf`` and finiteness/overflow
+    checks run per-parameter during streaming load (wrapped with partial-load advice on mid-loop failure). Under
+    ``tt-run``, ranks agree on the checkpoint manifest and load options and coordinate phases so a failure on one rank
+    stops every rank together. A parameter of the model that the layout does not map keeps its value and is reported
+    (a LoRA adapter, say).
 
     Raises:
         FileNotFoundError: *directory* does not exist or has no .safetensors files.
         NotADirectoryError: *directory* exists and is not a directory.
         LayoutError: a fused parameter is TP-sharded without declaring ``fused_segments``.
-        TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``, or *spec* /
-            *canonical_name* / *aliases* / *allow_row_padding* / *slice_rows* has an unsupported type.
+        TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``, *spec* /
+            *canonical_name* / *aliases* / *allow_row_padding* / *slice_rows* has an unsupported type, or
+            ``canonical_name`` / ``prepare_load`` / ``from_hf`` returned an invalid type.
         ValueError: *canonical_name* was passed with an already-open :class:`HfCheckpoint`; *spec* maps two aliases of
             the same tied parameter; a parameter's stored dtype is unsupported; *slice_rows* / *allow_row_padding* is
             invalid; or a fused parameter's declared segments disagree with the layout (``check_fused_layout``).
         DtypeMismatchError: a checkpoint tensor overflows to non-finite values when cast to the parameter's dtype.
-        CheckpointError: a checkpoint tensor contains non-finite values (NaN or Inf), or loading failed mid-write.
-        RuntimeError: the layout maps a parameter the model lacks; the checkpoint lacks a tensor; a tensor is not
-            stored as a float, or its shape is not the one the model's config implies; or an untied checkpoint is
-            loaded into a weight-tied model.
+        CheckpointError: a checkpoint tensor contains non-finite values (NaN or Inf), loading failed mid-write, or a
+            multi-rank peer failed / disagreed under ``tt-run``.
+        RuntimeError: the layout maps a parameter the model lacks; the checkpoint lacks a tensor; two tensors collide
+            after ``canonical_name``; a tensor is not stored as an allowed float dtype; a checkpoint tensor, live
+            parameter canonical shape, or ``from_hf`` block disagrees with the spec; or an untied checkpoint is loaded
+            into a weight-tied model.
     """
     group = current_group()
 
@@ -324,13 +379,13 @@ def load(
                 if isinstance(directory, HfCheckpoint)
                 else stack.enter_context(HfCheckpoint(directory, resolved_canonical))
             )
-            layout = resolved_spec.layout
+            layout: Mapping[str, HfTensors] = _normalize_layout_aliases(resolved_spec.layout, pre_by_name)
             plan_aliases: Mapping[str, str] = {}
             plan_pad: tuple[str, ...] = ()
             plan_slices: Mapping[str, int] = {}
 
             if resolved_spec.prepare_load is not None:
-                plan = resolved_spec.prepare_load(ckpt, set(param_names), layout)
+                plan = resolved_spec.prepare_load(ckpt, frozenset(param_names), layout)
                 if plan is not None:
                     if not isinstance(plan, HfLoadPlan):
                         raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(plan).__name__}")
@@ -341,19 +396,16 @@ def load(
                     plan_slices = plan.slice_rows
 
             merged_aliases: dict[str, str] = {**resolved_spec.aliases, **plan_aliases, **caller_aliases}
-            pad_allowed: set[str] = {*plan_pad, *caller_pad_allowed}
-            row_slices: dict[str, int] = {**plan_slices, **caller_slice_rows}
+            pad_allowed: set[str] = {pre_by_name.get(name, name) for name in (*plan_pad, *caller_pad_allowed)}
+            row_slices: dict[str, int] = {
+                **{pre_by_name.get(k, k): v for k, v in plan_slices.items()},
+                **{pre_by_name.get(k, k): v for k, v in caller_slice_rows.items()},
+            }
 
-            if unknown := sorted(set(layout) - set(pre_by_name)):
-                raise RuntimeError(f"the layout maps parameters the model does not have: {unknown}")
-            seen_primary: dict[str, str] = {}
-            for name in layout:
-                primary = pre_by_name[name]
-                if primary in seen_primary:
-                    raise ValueError(
-                        f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
-                    )
-                seen_primary[primary] = name
+            seen_primary = _resolve_layout_primaries(
+                layout, pre_by_name, missing_msg="the layout maps parameters the model does not have:"
+            )
+            layout = {pre_by_name[name]: held for name, held in layout.items()}
 
             for name, n_rows in row_slices.items():
                 if name not in layout:
@@ -361,7 +413,7 @@ def load(
                 held = layout[name]
                 if len(held.tensors) != 1 or held.is_row_vector or held.tensors[0].transposed:
                     raise ValueError(f"{name}: slice_rows supports only a single non-transposed 2-D HF tensor")
-                if n_rows <= 0 or n_rows != held.tensors[0].shape[0]:
+                if n_rows != held.tensors[0].shape[0]:
                     raise ValueError(
                         f"{name}: slice_rows={n_rows} must match the layout tensor rows {held.tensors[0].shape[0]}"
                     )
@@ -381,7 +433,7 @@ def load(
             if resolved_spec.tied_embeddings is not None:
                 _check_tied_embeddings(ckpt, layout, resolved_spec.tied_embeddings, source=source)
 
-            _check_missing_sources(ckpt, layout, source)
+            _check_missing_sources(ckpt, layout, source, tied_embeddings=resolved_spec.tied_embeddings)
 
             for name, held in layout.items():
                 for tensor in held.tensors:
@@ -398,48 +450,43 @@ def load(
                         raise RuntimeError(
                             f"{src}: has shape {list(shape)}; the model's config implies {list(tensor.shape)}"
                         )
-            return ckpt, layout, seen_primary, pad_allowed, row_slices, source
+            return ckpt, layout, seen_primary, merged_aliases, pad_allowed, row_slices, source
 
-        checkpoint, layout, seen_primary, pad_allowed, row_slices, source = _run_phase(
+        checkpoint, layout, seen_primary, merged_aliases, pad_allowed, row_slices, source = _run_phase(
             group, "opening and validating the HF checkpoint", open_and_validate_checkpoint
         )
+
+        if group.size > 1:
+            dir_label = None if isinstance(directory, HfCheckpoint) else str(Path(directory).resolve())
+            agreement = (
+                dir_label,
+                checkpoint._manifest(),
+                sorted(merged_aliases.items()),
+                sorted(pad_allowed),
+                sorted(row_slices.items()),
+            )
+            group.agree(
+                "the HF checkpoint and load options",
+                state_hash(agreement),
+                shown=(dir_label, len(checkpoint.names), sorted(merged_aliases.items())),
+            )
 
         def collect_and_validate_model():
             fsdp_states = reshard_fsdp_modules(model)
             live_params = [lt for lt in collect_model(model) if lt.info.role == "param"]
             primary_live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in live_params}
-            by_name = alias_map(((lt.key, lt.info.live_keys, lt) for lt in live_params), MODEL_PREFIX)
             for name, held in layout.items():
-                lt = by_name[name]
+                lt = primary_live[name]
                 info = lt.info
-                if info.dtype not in _LOAD_DTYPES:
-                    supported = ", ".join(sorted(_LOAD_DTYPES))
+                if info.dtype not in STORED_FLOAT_DTYPES:
+                    supported = ", ".join(sorted(STORED_FLOAT_DTYPES))
                     raise ValueError(f"{name}: hf.load supports {supported} parameters, not {info.dtype}")
                 check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
                 check_fused_layout(name, held, info.transform, info.tp_split)
-                shape = tuple(int(n) for n in info.canonical_shape)
-                if len(shape) < 2 or any(dim != 1 for dim in shape[:-2]):
-                    raise RuntimeError(f"{name}: expected leading unit dims and rank >= 2, got {list(shape)}")
-                rows, cols = shape[-2], shape[-1]
-                expected_rows, expected_cols = held.expected_2d_shape
-                if held.is_row_vector:
-                    if (rows, cols) != (1, expected_cols):
-                        raise RuntimeError(
-                            f"{name}: checkpoint gives shape [1, {expected_cols}], "
-                            f"but parameter has canonical shape {list(shape)}"
-                        )
-                elif (expected_rows > rows or expected_cols != cols) or (
-                    name not in pad_allowed and expected_rows != rows
-                ):
-                    raise RuntimeError(
-                        f"{name}: checkpoint gives shape [{expected_rows}, {expected_cols}], "
-                        f"which does not fit canonical shape {list(shape)}"
-                    )
-            return fsdp_states, primary_live, by_name
+                check_canonical_shape(name, held, info.canonical_shape, allow_row_padding=name in pad_allowed)
+            return fsdp_states, primary_live
 
-        fsdp_states, primary_live, by_name = _run_phase(
-            group, "validating the model for HF load", collect_and_validate_model
-        )
+        fsdp_states, primary_live = _run_phase(group, "validating the model for HF load", collect_and_validate_model)
 
         placed: list[str] = []
         local: set[tuple[int, ...]] = set()
@@ -461,7 +508,7 @@ def load(
             shared_mesh = _shares_mesh(local, device)
             used: set[str] = set()
             for name, held in layout.items():
-                lt = by_name[name]
+                lt = primary_live[name]
                 info = lt.info
                 placing = False
                 try:

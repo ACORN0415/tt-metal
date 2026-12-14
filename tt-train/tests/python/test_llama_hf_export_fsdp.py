@@ -107,12 +107,16 @@ def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_e
     mask = build_causal_mask(SEQ_LEN, device=True)
     model(ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32), mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    for block in model.blocks:
+        assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+        assert block._fsdp_state._cached_shards, "precondition: gathered block should hold cached shards"
 
-    # A failing load must not reshard the gathered FSDP modules.
+    # A failing load must not reshard the gathered FSDP modules or clear their cached shards.
     with expect_error(FileNotFoundError, "does not exist"):
         load_from_safetensors(model, tmp_path / "missing")
-    assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+    for block in model.blocks:
+        assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+        assert block._fsdp_state._cached_shards
 
     # Loading into the gathered FSDP model reshards it and clears stale _cached_shards.
     load_from_safetensors(model, source_b)
@@ -120,7 +124,7 @@ def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_e
         assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
         assert not block._fsdp_state._cached_shards
 
-    # Run another forward + reshard so any stale cached shard would overwrite the loaded weights.
+    # Confirm the newly loaded sharded weights survive a subsequent forward + reshard + export cycle.
     model(ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32), mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
     for block in model.blocks:

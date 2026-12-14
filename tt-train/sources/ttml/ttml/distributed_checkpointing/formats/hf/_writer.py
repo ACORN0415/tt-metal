@@ -23,23 +23,25 @@ import re
 import shutil
 import tempfile
 import warnings
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
-import ml_dtypes
 import numpy as np
 
 import ttnn
 
-from ..._canonical import _canonical_parameters_from_live, _iter_canonical_from_index
+from ..._canonical import STORED_FLOAT_DTYPES, _canonical_parameters_from_live, _iter_canonical_from_index
 from ..._index import alias_map, read_index
-from ..._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
+from ..._state_dict import LOGICAL_DTYPES, MODEL_PREFIX, check_fsdp_resharded, collect_model
 from ._spec import (
+    HF_DTYPE_NAMES,
+    HF_FLOAT_DTYPES,
     ConfigPatcher,
-    HfLayoutProvider,
-    HfSpec,
-    HfSpecProvider,
+    HfSpecLike,
     HfTensors,
+    PathLike,
+    _resolve_layout_primaries,
     _validate_layout,
     check_canonical_shape,
     check_fused_layout,
@@ -68,13 +70,8 @@ WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 # Dtype names a DCP TensorInfo or checkpoint Entry records, mapped to numpy dtypes. float16 is not stored in TTML,
 # but loaders read it, so an explicit ``dtype`` may still ask for it.
-_STORED_DTYPE_NAMES = {"F32": np.dtype(np.float32), "BF16": np.dtype(ml_dtypes.bfloat16)}
-_EXPORT_DTYPES = frozenset((*_STORED_DTYPE_NAMES.values(), np.dtype(np.float16)))
-_HF_DTYPE_NAMES = {
-    np.dtype(np.float32): "float32",
-    np.dtype(ml_dtypes.bfloat16): "bfloat16",
-    np.dtype(np.float16): "float16",
-}
+_STORED_DTYPE_NAMES = {name: np.dtype(LOGICAL_DTYPES[name]) for name in STORED_FLOAT_DTYPES}
+_EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
 
 _INT_RE = re.compile(r"(\d+)")
 
@@ -186,16 +183,7 @@ def _validate_export(
         ((f"{MODEL_PREFIX}{key}", entry.live_keys, key) for key, entry in entries.items()),
         MODEL_PREFIX,
     )
-    if missing := sorted(set(layout) - set(name_to_primary)):
-        raise RuntimeError(f"the {source} has no parameters {missing}")
-    seen_primary: dict[str, str] = {}
-    for name in layout:
-        primary = name_to_primary[name]
-        if primary in seen_primary:
-            raise ValueError(
-                f"{name} and {seen_primary[primary]} map the same tied parameter ({primary}); include only one"
-            )
-        seen_primary[primary] = name
+    seen_primary = _resolve_layout_primaries(layout, name_to_primary, missing_msg=f"the {source} has no parameters")
     _refuse_unmapped(entries, seen_primary, caller=caller)
     stored: set[np.dtype] = set()
     for name, held in layout.items():
@@ -218,7 +206,7 @@ def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: Con
     if not isinstance(original, dict):
         raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
     patched = copy.deepcopy(original)
-    dtype_name = _HF_DTYPE_NAMES[written]
+    dtype_name = HF_DTYPE_NAMES[written]
     if "torch_dtype" in patched or "dtype" not in patched:
         patched["torch_dtype"] = dtype_name
     if "dtype" in patched:
@@ -273,10 +261,10 @@ def _choose_staging_parent(resolved_out: Path) -> Path:
 def write(
     parameters: Iterable[tuple[str, np.ndarray]],
     layout: Mapping[str, HfTensors],
-    out_dir: str | os.PathLike,
+    out_dir: PathLike,
     *,
     dtype: np.dtype | type,
-    hf_source_dir: str | os.PathLike | None = None,
+    hf_source_dir: PathLike | None = None,
     max_shard_size: int | str = "5GB",
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
@@ -475,19 +463,12 @@ def write(
 
 def export(
     model: Any,
-    out_dir: str | os.PathLike,
+    out_dir: PathLike,
     *,
-    hf_source_dir: str | os.PathLike | None = None,
+    hf_source_dir: PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
-    spec: (
-        HfSpec
-        | Mapping[str, HfTensors]
-        | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
-        | HfSpecProvider
-        | HfLayoutProvider
-        | None
-    ) = None,
+    spec: HfSpecLike | None = None,
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
     """Write the parameters of the live *model* as a HuggingFace model directory (:func:`write`).
@@ -538,17 +519,11 @@ def export(
 
 
 def export_from_checkpoint(
-    ckpt_dir: str | os.PathLike,
-    spec: (
-        HfSpec
-        | Mapping[str, HfTensors]
-        | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
-        | HfSpecProvider
-        | HfLayoutProvider
-    ),
-    out_dir: str | os.PathLike,
+    ckpt_dir: PathLike,
+    spec: HfSpecLike,
+    out_dir: PathLike,
     *,
-    hf_source_dir: str | os.PathLike | None = None,
+    hf_source_dir: PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
     patch_hf_config: ConfigPatcher | None = None,

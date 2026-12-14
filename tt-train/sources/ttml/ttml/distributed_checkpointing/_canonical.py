@@ -73,7 +73,7 @@ from ._state_dict import (
 )
 from ._topology import Chunk, chunk_boxes
 
-_FLOAT_DTYPES = frozenset({"BF16", "F32"})
+STORED_FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _FLOAT_INPUT_DTYPES = frozenset({np.dtype(ml_dtypes.bfloat16), np.dtype(np.float16), np.dtype(np.float32)})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
 _ASSIGN_WORDING = _PartialFailureWording(
@@ -290,7 +290,7 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
         raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {target_dtype}")
     target = np.dtype(LOGICAL_DTYPES[target_dtype])
     native = arr.dtype if arr.dtype.byteorder in ("=", "|") else arr.dtype.newbyteorder("=")
-    if target_dtype in _FLOAT_DTYPES:
+    if target_dtype in STORED_FLOAT_DTYPES:
         if native not in _FLOAT_INPUT_DTYPES:
             if np.issubdtype(native, np.floating):
                 raise DtypeMismatchError(
