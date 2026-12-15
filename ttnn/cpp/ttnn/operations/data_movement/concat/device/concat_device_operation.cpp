@@ -42,6 +42,9 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
 
     const auto& input_tensors = tensor_args.input_tensors;
     const bool input_is_sharded = input_tensors[0].is_sharded();
+    if (args.crop_end != 0) {
+        return ConcatTiledUnalignedProgramFactory{};
+    }
 
     if (!uses_zero_copy_sharded_factory(input_tensors, args.output_mem_config)) {
         // The launch infra allocates the output tensor before factory selection, so the
@@ -119,6 +122,13 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
 
     const auto& input_tensors = tensor_args.input_tensors;
     TT_FATAL(!input_tensors.empty(), "need 1 or more tensors");
+    if (args.crop_end != 0) {
+        TT_FATAL(
+            input_tensors.size() == 1 &&
+                ttnn::prim::can_concat_width_crop(input_tensors[0], args.crop_begin, args.crop_end, args.output_mem_config),
+            "concat width crop: unsupported input");
+        return;
+    }
 
     const auto& first_input = input_tensors[0];
     auto shape_first = first_input.logical_shape();
@@ -264,6 +274,9 @@ tt::tt_metal::TensorSpec ConcatDeviceOperation::compute_output_specs(
     for (const Tensor& in_ref : tensor_args.input_tensors) {
         ttnn::Shape curr_shape = in_ref.logical_shape();
         shape_out[args.dim] += curr_shape[args.dim];
+    }
+    if (args.crop_end != 0) {
+        shape_out[args.dim] = args.crop_end - args.crop_begin;
     }
 
     return tt::tt_metal::TensorSpec(
@@ -650,5 +663,39 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
             .sub_core_grids = sub_core_grids,
         },
         OperationType::tensor_args_t{.input_tensors = input_tensors});
+}
+
+bool can_concat_width_crop(const Tensor& input, uint32_t begin, uint32_t end, const tt::tt_metal::MemoryConfig& mc) {
+    constexpr uint32_t FACE = 16;
+    if (input.storage_type() != StorageType::DEVICE || input.layout() != Layout::TILE || input.is_sharded() ||
+        mc.is_sharded() || input.device()->arch() == tt::ARCH::QUASAR) {
+        return false;
+    }
+    if (input.dtype() != DataType::BFLOAT16 && input.dtype() != DataType::FLOAT32) {
+        return false;
+    }
+    const auto& tile = input.tensor_spec().tile();
+    const auto& shape = input.logical_shape();
+    if (tile.get_height() != tt::constants::TILE_HEIGHT || tile.get_width() != tt::constants::TILE_WIDTH ||
+        shape.rank() < 2) {
+        return false;
+    }
+    return begin % FACE == 0 && end % FACE == 0 && begin < end && end <= shape[-1] &&
+           (input.physical_volume() / input.padded_shape()[-1]) % tt::constants::TILE_HEIGHT == 0;
+}
+
+Tensor concat_width_crop(
+    const Tensor& input, uint32_t begin, uint32_t end, const tt::tt_metal::MemoryConfig& output_mem_config) {
+    using OperationType = ttnn::prim::ConcatDeviceOperation;
+    return ttnn::device_operation::launch<OperationType>(
+        OperationType::operation_attributes_t{
+            .dim = static_cast<uint32_t>(input.logical_shape().rank() - 1),
+            .groups = 1,
+            .output_mem_config = output_mem_config,
+            .sub_core_grids = std::nullopt,
+            .crop_begin = begin,
+            .crop_end = end,
+        },
+        OperationType::tensor_args_t{.input_tensors = {input}});
 }
 }  // namespace ttnn::prim

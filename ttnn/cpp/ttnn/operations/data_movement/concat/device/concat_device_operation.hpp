@@ -62,6 +62,11 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const std::optional<ttnn::CoreRangeSet>& sub_core_grids = std::nullopt);
+
+// Last-dim slice [begin, end) of an interleaved TILE tensor, begin/end multiples of 16 (face copy, no retilize).
+Tensor concat_width_crop(
+    const Tensor& input, uint32_t begin, uint32_t end, const tt::tt_metal::MemoryConfig& output_mem_config);
+bool can_concat_width_crop(const Tensor& input, uint32_t begin, uint32_t end, const tt::tt_metal::MemoryConfig& mc);
 }  // namespace ttnn::prim
 
 namespace ttnn::operations::data_movement {

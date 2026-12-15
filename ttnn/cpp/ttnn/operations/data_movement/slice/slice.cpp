@@ -7,6 +7,9 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/data_movement/concat/device/concat_device_operation.hpp"
+#include <cstdlib>
+#include <string_view>
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
@@ -246,6 +249,28 @@ ttnn::Tensor slice(
     // Use the RM path when input isn't TILE, or TILE input has strided/1D/non-tile-aligned begins
     // (ends are padded downstream, so only begin alignment matters).
     bool rm_only = (input_tensor.layout() != Layout::TILE) || (!no_step || one_dimensional || !handled_tile_alignment);
+
+    // Face-aligned last-dim slice of an interleaved TILE tensor (e.g. the channel split of a YOLO C2f block, 32 ->
+    // 16 + 16): a begin that is a multiple of 16 but not of 32 starts on a face boundary, so the output tiles can be
+    // assembled by copying whole 16x16 faces (the concat face program with one input) instead of the
+    // untilize -> row-major slice -> tilize round trip.  ttsim, 20 cores, [1,1,6400,32] -> [..,16:32]: see
+    // bench notes.  TT_SLICE_FACE_PATH=0 disables.
+    if (rm_only && input_tensor.layout() == Layout::TILE && no_step && !one_dimensional &&
+        !optional_output_tensor.has_value() && !sub_core_grids.has_value() && !input_tensor.is_sharded() &&
+        !output_memory_config.is_sharded()) {
+        const char* env = std::getenv("TT_SLICE_FACE_PATH");
+        bool full_other_dims = true;
+        const auto& in_shape = input_tensor.logical_shape();
+        for (size_t i = 0; i + 1 < input_rank; ++i) {
+            full_other_dims &= modified_begins[i] == 0 && modified_ends[i] == in_shape[i];
+        }
+        const uint32_t b0 = modified_begins[input_rank - 1];
+        const uint32_t e0 = std::min<uint32_t>(modified_ends[input_rank - 1], in_shape[-1]);
+        if ((env == nullptr || std::string_view(env) != "0") && full_other_dims &&
+            ttnn::prim::can_concat_width_crop(input_tensor, b0, e0, output_memory_config)) {
+            return ttnn::prim::concat_width_crop(input_tensor, b0, e0, output_memory_config);
+        }
+    }
 
     // Implicit inheritance from a sharded input: rescale the shard spec to the sliced shape so the
     // output doesn't reuse the input's (oversized) spec. Covers HEIGHT/WIDTH/BLOCK. (Issue #38016)

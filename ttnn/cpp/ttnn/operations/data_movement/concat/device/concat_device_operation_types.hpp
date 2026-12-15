@@ -17,6 +17,10 @@ struct ConcatParams {
     unsigned int groups;
     tt::tt_metal::MemoryConfig output_mem_config;
     std::optional<ttnn::CoreRangeSet> sub_core_grids;
+    // Width crop of a single TILE input ([crop_begin, crop_end) columns, both multiples of 16; crop_end == 0 means
+    // no crop).  Used by ttnn.slice for face-aligned last-dim slices: the face-copy concat program with one input.
+    uint32_t crop_begin = 0;
+    uint32_t crop_end = 0;
 };
 
 struct ConcatInputs {

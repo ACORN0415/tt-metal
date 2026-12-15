@@ -153,16 +153,20 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
     const auto& input_tensors = tensor_args.input_tensors;
     Tensor& output = tensor_return_value;
     const uint32_t num_tensors = input_tensors.size();
+    const bool crop = operation_attributes.crop_end != 0;
 
     TT_FATAL(
-        is_supported_tiled_unaligned_config(
+        crop || is_supported_tiled_unaligned_config(
             input_tensors,
             operation_attributes.dim,
             operation_attributes.groups,
             operation_attributes.output_mem_config),
         "ConcatTiledUnalignedProgramFactory selected for an unsupported configuration");
 
-    const BandGeometry g = compute_band_geometry(input_tensors);
+    BandGeometry g = compute_band_geometry(input_tensors);
+    if (crop) {
+        g.out_wt = tt::div_up(operation_attributes.crop_end - operation_attributes.crop_begin, TILE_WIDTH);
+    }
     const tt::DataFormat df = datatype_to_dataformat_converter(input_tensors[0].dtype());
     const uint32_t tile_bytes = tt::tile_size(df);
     const uint32_t tile_row_bytes = TILE_WIDTH * g.element_size;
@@ -171,7 +175,7 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
     for (uint32_t b : g.in_w_bytes) {
         logical_row_bytes += b;
     }
-    const uint32_t tail_bytes = out_row_bytes - logical_row_bytes;
+    const uint32_t tail_bytes = crop ? 0 : out_row_bytes - logical_row_bytes;
     const bool fp32_lossless = input_tensors[0].dtype() == DataType::FLOAT32;
 
     TT_FATAL(
@@ -201,12 +205,19 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
         if (env != nullptr && std::string_view(env) == "0") {
             face_aligned = false;
         }
+        face_aligned |= crop;  // crop bounds are checked to be multiples of 16 in validate
         if (face_aligned) {
             const uint32_t face_bytes = FACE * FACE * g.element_size;
             // half_map: for every 16-column half of the output band, its source (tensor, tile, half) or zero.
             std::vector<uint32_t> half_map(2 * g.out_wt, 0xFFFFFFFFu);
             uint32_t out_half = 0;
-            for (uint32_t i = 0; i < num_tensors; ++i) {
+            if (crop) {
+                for (uint32_t k = operation_attributes.crop_begin / FACE; k < operation_attributes.crop_end / FACE; ++k) {
+                    TT_FATAL(k / 2 < (1u << 15), "concat face path: index overflow");
+                    half_map[out_half++] = ((k / 2) << 1) | (k % 2);
+                }
+            }
+            for (uint32_t i = 0; i < num_tensors && !crop; ++i) {
                 const uint32_t halves = (g.in_w_bytes[i] / g.element_size) / FACE;
                 for (uint32_t k = 0; k < halves; ++k) {
                     TT_FATAL(k / 2 < (1u << 15) && i < (1u << 16), "concat face path: index overflow");
