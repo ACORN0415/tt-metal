@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -843,7 +845,6 @@ Result conv2d_DRAM(
     }
 
     const auto unflattened_input_shape = ttnn::Shape{batch_size, input_height, input_width, in_channels};
-    input_tensor_on_device = ttnn::reshape(input_tensor_on_device, unflattened_input_shape, unflattened_input_shape);
     TT_FATAL(input_tensor_on_device.memory_config().is_dram(), "Conv DRAM expects the input tensor to be in DRAM.");
     TT_FATAL(
         input_tensor_on_device.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
@@ -882,9 +883,41 @@ Result conv2d_DRAM(
         compute_config,
         device);
 
-    std::vector<std::reference_wrapper<Tensor>> output_tensors = {std::ref(dram_output_tensor)};
-    ttnn::operations::op_slicing::run_sliced_op(
-        input_tensor_on_device, output_tensors, &slice_attr, dram_slice_config_);
+    // When the auto slice search would pick a single slice (everything fits in L1), run the L1 conv directly on the
+    // flattened [1, 1, N*H*W, C] input.  run_sliced_op would do the same, but only after reshaping the input to
+    // [N, H, W, C] (and the output back), which for a TILE tensor with H % 32 != 0 is a full re-layout on device:
+    // ttsim, 20 cores, 80x80x16 3x3 conv: 7.3k clocks of reshape around a 3.3k conv.  TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0
+    // restores the old route.
+    bool direct_single_slice = false;
+    {
+        const char* env = std::getenv("TT_CONV_DRAM_SINGLE_SLICE_DIRECT");
+        const auto& in_shape = input_tensor_on_device.logical_shape();
+        const bool flat_input = in_shape.rank() == 4 && in_shape[0] == 1 && in_shape[1] == 1 &&
+                                in_shape[2] == batch_size * input_height * input_width;
+        const bool auto_slices = !(dram_slice_config_.has_value() && dram_slice_config_->num_slices > 0);
+        if ((env == nullptr || std::string_view(env) != "0") && flat_input && auto_slices) {
+            const auto cfg = ttnn::operations::op_slicing::determine_slice_config(
+                &slice_attr,
+                unflattened_input_shape,
+                dram_output_tensor.logical_shape(),
+                dram_slice_config_,
+                dram_output_tensor.layout(),
+                device);
+            direct_single_slice = cfg.num_slices == 1;
+        }
+    }
+    if (direct_single_slice) {
+        dram_output_tensor.deallocate(true);
+        auto out = slice_attr.run_L1_op(input_tensor_on_device, {0, 0}, {output_height, output_width});
+        dram_output_tensor = ttnn::to_memory_config(
+            out[0], MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
+    } else {
+        input_tensor_on_device =
+            ttnn::reshape(input_tensor_on_device, unflattened_input_shape, unflattened_input_shape);
+        std::vector<std::reference_wrapper<Tensor>> output_tensors = {std::ref(dram_output_tensor)};
+        ttnn::operations::op_slicing::run_sliced_op(
+            input_tensor_on_device, output_tensors, &slice_attr, dram_slice_config_);
+    }
 
     if (should_deallocate_act) {
         input_tensor_on_device.deallocate(true);
