@@ -38,6 +38,18 @@ using ttnn::Conv2dResultWithOptions;
 using Result = Conv2dResult;
 using ResultWithOptions = Conv2dResultWithOptions;
 
+namespace {
+std::optional<const CoreGrid> mm_fused_act_core_grid(
+    const ttnn::Tensor& input, const Conv2dConfig& conv_config, MeshDevice* device) {
+    const char* env = std::getenv("TT_CONV_MM_FUSE_ACT");
+    if (input.is_sharded() || !conv_config.activation.has_value() || (env != nullptr && std::string_view(env) == "0")) {
+        return std::nullopt;
+    }
+    const auto g = device->compute_with_storage_grid_size();
+    return CoreGrid(g.x, g.y);
+}
+}  // namespace
+
 Result conv2d_L1(
     const ttnn::Tensor& input_tensor_,
     const ttnn::Tensor& weight_tensor_,
@@ -206,7 +218,9 @@ Result conv2d_L1(
         opt_conv_op_block_config.act_block_h_ntiles,
         input_height,
         input_width,
-        conv_mm_runs_interleaved(auto_shard, mm_conv, in_channels, out_channels, batch_size * output_height * output_width, device),
+        conv_mm_runs_interleaved(
+            auto_shard, mm_conv, in_channels, out_channels, batch_size * output_height * output_width, device,
+            input_tensor.layout() == Layout::TILE),
         out_channels,
         bias_tensor.has_value(),
         conv_config.enable_kernel_stride_folding.value(),
@@ -372,7 +386,11 @@ Result conv2d_L1(
         program_config,
         // for sharded input, activation is set on program config
         input_tensor_post_tm.is_sharded() ? std::nullopt : conv_config.activation,
-        compute_config);
+        compute_config,
+        // Interleaved input: matmul only fuses a user activation into the kernel when a core grid is given;
+        // otherwise it runs it as a separate unary op after the matmul (ttsim, 20 cores, 1x1 conv 32->32 @80x80:
+        // SiLU 972 clocks on top of a 1,370-clock matmul).  TT_CONV_MM_FUSE_ACT=0 keeps the separate op.
+        mm_fused_act_core_grid(input_tensor_post_tm, conv_config, device));
 
     if (should_deallocate_act) {
         input_tensor_post_tm.deallocate(/*force*/ true);

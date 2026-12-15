@@ -283,7 +283,8 @@ bool conv_mm_runs_interleaved(
     uint32_t in_channels,
     uint32_t out_channels,
     uint32_t output_nhw,
-    MeshDevice* device);
+    MeshDevice* device,
+    bool input_tiled = false);
 
 std::tuple<ttnn::Tensor, sliding_window::ParallelConfig, sliding_window::ParallelConfig>
 shard_or_reshard_tensor_if_required(

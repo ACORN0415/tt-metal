@@ -865,7 +865,8 @@ bool conv_mm_runs_interleaved(
     uint32_t in_channels,
     uint32_t out_channels,
     uint32_t output_nhw,
-    MeshDevice* device) {
+    MeshDevice* device,
+    bool input_tiled) {
     // Auto-sharded 1x1 convs used to always skip sharding and run the matmul on the interleaved tensor.  That was
     // faster only for tile-aligned, narrow channels (<= 128 in, both multiples of 32); with unaligned channels
     // (padding + tilize) or wide inputs, height-sharded matmul was 1.4x-3.4x faster on a 20-core Blackhole grid.
@@ -881,7 +882,14 @@ bool conv_mm_runs_interleaved(
     }
     const bool narrow_aligned = in_channels % tt::constants::TILE_WIDTH == 0 &&
                                 out_channels % tt::constants::TILE_WIDTH == 0 && in_channels <= 128;
-    if (narrow_aligned) {
+    // An input that is already TILE on the device needs no tilize, and the interleaved matmul can fuse the
+    // activation (see conv2d_L1); sharding then only adds the interleaved->sharded copy.  ttsim, 20 cores, bf16
+    // tiled input + SiLU: 256->128 @10x10 2,559 -> 1,280 clocks, 384->256 @10x10 4,861 -> 1,538, 48->32 @80x80
+    // 7,680 -> 6,912 (bit-identical outputs).
+    // TT_CONV_MM_TILED_INTERLEAVED=0 drops the tiled-input rule (A/B).
+    const char* tiled_env = std::getenv("TT_CONV_MM_TILED_INTERLEAVED");
+    input_tiled &= tiled_env == nullptr || std::string_view(tiled_env) != "0";
+    if (narrow_aligned || input_tiled) {
         return true;
     }
     const auto grid = device->compute_with_storage_grid_size();
@@ -936,7 +944,9 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
 
         // In case we are in auto sharded codepath and convolution maps to matmul
         // Skip sharding of the input tensor and run the matmul out of interleaved tensor.
-        bool auto_shard_mm = conv_mm_runs_interleaved(auto_shard, is_mm_conv, in_channels, out_channels, batch_size * height * width, device);
+        bool auto_shard_mm = conv_mm_runs_interleaved(
+            auto_shard, is_mm_conv, in_channels, out_channels, batch_size * height * width, device,
+            input_tensor_.layout() == Layout::TILE);
         if (input_tensor_on_device) {
             if (is_mm_conv && input_tensor.layout() == Layout::ROW_MAJOR &&
                 parallel_config.shard_scheme != TensorMemoryLayout::HEIGHT_SHARDED) {

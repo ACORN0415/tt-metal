@@ -1558,7 +1558,9 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         opt_conv_op_block_config.act_block_h_ntiles,
         input_height,
         input_width,
-        conv_mm_runs_interleaved(auto_shard, mm_conv, in_channels, out_channels, batch_size * output_height * output_width, device) || (mm_conv && is_dram_conv),
+        conv_mm_runs_interleaved(
+            auto_shard, mm_conv, in_channels, out_channels, batch_size * output_height * output_width, device,
+            input_layout == Layout::TILE) || (mm_conv && is_dram_conv),
         out_channels,
         has_bias,
         conv_config.enable_kernel_stride_folding.value(),
