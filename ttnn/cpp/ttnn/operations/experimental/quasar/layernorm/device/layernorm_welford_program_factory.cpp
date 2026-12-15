@@ -53,6 +53,7 @@ struct UnitNames {
         xmm("xmm" + suffix),
         tmp("tmp" + suffix),
         shift("shift" + suffix),
+        sq("sq" + suffix),
         betat("betat" + suffix),
         pstat("pstat" + suffix),
         pall("pall" + suffix),
@@ -71,6 +72,7 @@ struct UnitNames {
     DFBSpecName xmm;    // compute self-loop: normalise / affine intermediate
     DFBSpecName tmp;    // compute self-loop: mean * rstd column, fused kernel only
     DFBSpecName shift;  // compute self-loop: mean * rstd as a whole tile, fused kernel only
+    DFBSpecName sq;     // compute self-loop: rms_norm split-row, the packer-accumulated squared tiles of a row
     DFBSpecName betat;  // compute self-loop: beta as whole tiles for the whole kernel, fused kernel only
     DFBSpecName pstat;  // compute -> reader: each NEO's mean and var, split-row kernel only
     DFBSpecName pall;   // reader -> compute: every NEO's mean and var, read whole by every NEO, split-row only
@@ -316,6 +318,10 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         spec.dataflow_buffers.push_back(dfb(names.ex2pe, stats_df, 1));
         spec.dataflow_buffers.push_back(dfb(names.out, out_df, stream_window));
         if (split) {
+            if (rms) {
+                // The packer accumulates the unit's squared tiles of a row into this one tile.
+                spec.dataflow_buffers.push_back(dfb(names.sq, stats_df, 1));
+            }
             // One tile per compute unit and row: its mean and variance, as two slots of the tile.
             spec.dataflow_buffers.push_back(dfb(names.pstat, stats_df, 1));
             spec.dataflow_buffers.push_back(dfb(names.pall, stats_df, 1));
@@ -420,6 +426,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         if (split) {
             compute_dfbs.push_back(ProducerOf(names.pstat, "pstat"));
             compute_dfbs.push_back(AllConsumerOf(names.pall, "pall"));
+            if (rms) {
+                self_loop(names.sq, "sq");
+            }
         } else if (!rms) {
             self_loop(names.ex, "ex");
         }
@@ -475,6 +484,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             }
             if (split) {
                 fp32_rings.push_back(names.pall);
+                if (rms) {
+                    fp32_rings.push_back(names.sq);
+                }
             }
             for (const auto& name : fp32_rings) {
                 compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
