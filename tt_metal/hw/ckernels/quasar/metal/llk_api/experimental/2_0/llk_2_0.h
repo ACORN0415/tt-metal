@@ -4,7 +4,7 @@
 
 #pragma once
 
-// Id-free (2.0) Quasar LLK API: copy (FPU datacopy and unpack-to-dest), eltwise binary, matmul, pack.
+// Id-free (2.0) Quasar LLK API: copy (FPU datacopy and unpack-to-dest), eltwise binary and broadcast, matmul, pack.
 // New functions only -- the legacy DFB-id LLK API (llk_*_api.h) is untouched. Every function takes the operand's
 // LLKMemDescriptor (L1 format + tile shape) as an NTTP and, where the op reads/writes L1, a buffer-descriptor base
 // (16B units) at init and L1 tile indices relative to it at execute. No DFB id, no host format tables.
@@ -15,9 +15,10 @@
 // register formats, MOP. So no reconfig and no uninit: on Quasar every op is re-initialised before it runs anyway.
 // Execute functions and the once-per-kernel hw_configure setups (24-52 B) are plain inline.
 //
-// Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so the compute layer
-// restricts 2.0 operands to 16-bit float formats, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and
-// pack, at a 32-bit Dest. With a 32-bit Dest the packer reads Float32.
+// Src register formats come from the L1 format via src_format (the host table's rule, on device): 16-bit floats as
+// is, MX block floats expand to Float16_b, Float32 narrows to Tf32 (32-bit Dest) or Float16_b. FPU operands (binary,
+// broadcast, matmul) take all of these; copy and pack stay at 16-bit floats plus Float32 at a 32-bit Dest, where
+// Float32 never enters SrcA/SrcB (unpack-to-dest copy, pack). With a 32-bit Dest the packer reads Float32.
 
 #include <cstdint>
 
@@ -29,14 +30,20 @@
 #include "llk_tdma_guard.h"
 #endif
 #ifdef TRISC_UNPACK
+#include "llk_unpack_binary_broadcast_operands.h"
+#include "llk_unpack_binary_operands.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand.h"
+#include "llk_unpack_unary_broadcast_operands.h"
 #include "llk_unpack_unary_operand_to_dest.h"
 #endif
 #ifdef TRISC_MATH
 #include "llk_math_common.h"
 #include "llk_sfpu_common.h"
+#include "llk_math_eltwise_binary.h"
+#include "llk_math_eltwise_binary_broadcast.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+#include "llk_math_unary_broadcast.h"
 #endif
 #ifdef TRISC_PACK
 #include "llk_pack.h"
@@ -47,8 +54,22 @@ namespace llk_2_0 {
 
 using ckernel::experimental::LLKMemDescriptor;
 
-// Register format == L1 format holds for the 16-bit float formats only (see the header comment).
+// 16-bit float formats: register format == L1 format (see the header comment).
 constexpr bool is_supported_format(DataFormat f) { return f == DataFormat::Float16_b || f == DataFormat::Float16; }
+
+// FPU operand (SrcA/SrcB) L1 formats: 16-bit floats, Float32, and the 8-bit MX formats (Quasar has no Bfp8_b).
+constexpr bool is_fpu_operand_format(DataFormat f) {
+    return is_supported_format(f) || f == DataFormat::Float32 || f == DataFormat::MxFp8R || f == DataFormat::MxFp8P ||
+           f == DataFormat::MxInt8;
+}
+
+// SrcA/SrcB register format an FPU operand's L1 format unpacks to (jit_build/data_format.cpp rule).
+constexpr DataFormat src_format(DataFormat f, bool en_32bit_dest) {
+    if (f == DataFormat::Float32) {
+        return en_32bit_dest ? DataFormat::Tf32 : DataFormat::Float16_b;
+    }
+    return is_mx_format(f) ? DataFormat::Float16_b : f;
+}
 
 // Copy (unpack-to-dest) and pack operands also take Float32 at a 32-bit Dest: it never enters SrcA/SrcB.
 constexpr bool is_supported_format(DataFormat f, bool en_32bit_dest) {
@@ -81,10 +102,12 @@ inline void tdma_guard_note_bd([[maybe_unused]] const std::uint32_t bd_base) {
 /**
  * @brief Kernel-wide unpack setup: SrcA/SrcB register formats and the unpack-to-dest bank offset reset.
  * @tparam A, B: Descriptors of the operands unpacked to SrcA / SrcB.
+ * @tparam EN_32BIT_DEST: 32-bit Dest (picks the Src format of Float32 operands).
  */
-template <LLKMemDescriptor A, LLKMemDescriptor B>
+template <LLKMemDescriptor A, LLKMemDescriptor B, bool EN_32BIT_DEST>
 inline void unpack_hw_configure() {
-    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(A.format, B.format);
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        src_format(A.format, EN_32BIT_DEST), src_format(B.format, EN_32BIT_DEST));
     _llk_unpack_dest_init_();
 }
 
@@ -136,6 +159,62 @@ inline void unpack_to_dest(const std::uint32_t bd_base, const std::uint32_t l1_t
     tdma_guard_note_bd(bd_base);
     _llk_unpack_unary_operand_to_dest_tile_(l1_tile, dst_index);
 }
+
+/**
+ * @brief Init for unpacking two operands, A -> SrcA (Unp0) and B -> SrcB (Unp1): descriptors, formats, MOP.
+ * @tparam DA, DB: Operand descriptors (same tile shape).
+ * @tparam EN_32BIT_DEST: 32-bit Dest (picks the Src format of Float32 operands).
+ * @tparam BCAST: SrcB broadcast (NONE / COL / ROW / SCALAR).
+ * @param bd_a, bd_b: Buffer-descriptor bases (16B units) of A and B.
+ */
+template <LLKMemDescriptor DA, LLKMemDescriptor DB, bool EN_32BIT_DEST, BroadcastType BCAST = BroadcastType::NONE>
+LLK_2_0_NOINLINE void unpack_AB_init(const std::uint32_t bd_a, const std::uint32_t bd_b) {
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(DA.shape, bd_a, static_cast<std::uint32_t>(DA.format));
+    constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(DB.shape, bd_b, static_cast<std::uint32_t>(DB.format));
+    constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        src_format(DA.format, EN_32BIT_DEST), src_format(DB.format, EN_32BIT_DEST));
+    if constexpr (BCAST == BroadcastType::NONE) {
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, DA.shape, 1);
+    } else {
+        _llk_unpack_binary_broadcast_operands_init_<BCAST>(bfd_a, bfd_b, DA.shape, 1);
+    }
+}
+
+/** @brief Unpack A tile `tile_a` -> SrcA and B tile `tile_b` -> SrcB (indices relative to the init's bases). */
+template <LLKMemDescriptor DA, BroadcastType BCAST = BroadcastType::NONE>
+inline void unpack_AB(
+    const std::uint32_t bd_a, const std::uint32_t bd_b, const std::uint32_t tile_a, const std::uint32_t tile_b) {
+    tdma_guard_note_bd(bd_a);
+    tdma_guard_note_bd(bd_b);
+    if constexpr (BCAST == BroadcastType::NONE) {
+        _llk_unpack_binary_operands_(tile_a, tile_b, DA.shape);
+    } else {
+        _llk_unpack_binary_broadcast_operands_(tile_a, tile_b, DA.shape);
+    }
+}
+
+/**
+ * @brief Init for unpacking one operand to SrcB with a broadcast (Unp1): descriptor at `bd_base`, SrcB format, MOP.
+ * Full 32x32 tiles only (the broadcast unpacker indexes L1 in whole tiles).
+ * @tparam D: Operand descriptor.
+ * @tparam BCAST: Broadcast (COL / ROW / SCALAR).
+ * @tparam EN_32BIT_DEST: 32-bit Dest mode.
+ * @param bd_base: Buffer-descriptor base (16B units); tile indices of @ref unpack_B_bcast are relative to it.
+ */
+template <LLKMemDescriptor D, BroadcastType BCAST, bool EN_32BIT_DEST>
+LLK_2_0_NOINLINE void unpack_B_bcast_init(const std::uint32_t bd_base) {
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(D.shape, bd_base, static_cast<std::uint32_t>(D.format));
+    _llk_unpack_configure_unary_<p_unpacr::UNP_B>(src_format(D.format, EN_32BIT_DEST));
+    _llk_unpack_unary_broadcast_operands_init_<BCAST, EN_32BIT_DEST>(ckernel::trisc::BFD_ID_UNP1, D.shape, 1);
+}
+
+/** @brief Unpack L1 tile `l1_tile` (relative to the init's base `bd_base`) into SrcB, broadcast. */
+inline void unpack_B_bcast(const std::uint32_t bd_base, const std::uint32_t l1_tile) {
+    tdma_guard_note_bd(bd_base);
+    _llk_unpack_unary_broadcast_operands_(l1_tile, DEFAULT_TENSOR_SHAPE);  // full 32x32 tiles only (see init)
+}
 #endif
 
 #ifdef TRISC_MATH
@@ -147,7 +226,8 @@ inline void unpack_to_dest(const std::uint32_t bd_base, const std::uint32_t l1_t
  */
 template <LLKMemDescriptor A, LLKMemDescriptor B, bool EN_32BIT_DEST>
 inline void math_hw_configure() {  // once per kernel: inline
-    _llk_math_srcAB_hw_configure_<EN_32BIT_DEST>(A.format, B.format);
+    _llk_math_srcAB_hw_configure_<EN_32BIT_DEST>(
+        src_format(A.format, EN_32BIT_DEST), src_format(B.format, EN_32BIT_DEST));
     _llk_math_pack_sync_init_<DST_SYNC_MODE>();
     _llk_sfpu_hw_configure_<EN_32BIT_DEST>();
 }
@@ -172,6 +252,50 @@ inline void math_datacopy_init() {
 
 /** @brief Copy the SrcA tile into Dest tile `dst_index`. */
 inline void math_datacopy(const std::uint32_t dst_index) { _llk_math_eltwise_unary_datacopy_(dst_index); }
+
+/**
+ * @brief Init for Dest = SrcA [op] SrcB (ALU formats + MOP); mul keeps `FIDELITY`, add/sub run LoFi.
+ * @tparam BCAST: SrcB broadcast (NONE / COL / ROW / SCALAR), same as the unpack init.
+ * @param acc_to_dest: Accumulate into Dest instead of overwriting it.
+ */
+template <
+    EltwiseBinaryType TYPE,
+    LLKMemDescriptor DA,
+    LLKMemDescriptor DB,
+    bool EN_32BIT_DEST,
+    ckernel::MathFidelity FIDELITY,
+    BroadcastType BCAST = BroadcastType::NONE>
+inline void math_binary_init(const bool acc_to_dest) {
+    constexpr ckernel::MathFidelity fidelity =
+        TYPE == EltwiseBinaryType::ELWMUL ? FIDELITY : ckernel::MathFidelity::LoFi;
+    constexpr DataFormat srca = src_format(DA.format, EN_32BIT_DEST), srcb = src_format(DB.format, EN_32BIT_DEST);
+    math_alu_formats<EN_32BIT_DEST>(srca, srcb);
+    if constexpr (BCAST == BroadcastType::NONE) {
+        _llk_math_eltwise_binary_init_<TYPE, fidelity>(srca, srcb, DA.shape, acc_to_dest);
+    } else {
+        _llk_math_eltwise_binary_broadcast_init_<TYPE, BCAST, fidelity>(srca, srcb, DA.shape, acc_to_dest);
+    }
+}
+
+/** @brief Dest tile `dst_index` = SrcA [op] SrcB (broadcast per BCAST, same as the init). */
+template <EltwiseBinaryType TYPE, LLKMemDescriptor DA, BroadcastType BCAST = BroadcastType::NONE>
+inline void math_binary(const std::uint32_t dst_index) {
+    if constexpr (BCAST == BroadcastType::NONE) {
+        _llk_math_eltwise_binary_<TYPE>(dst_index, DA.shape);
+    } else {
+        _llk_math_eltwise_binary_broadcast_(dst_index);
+    }
+}
+
+/** @brief Init for the broadcast SrcB -> Dest copy of one 32x32 tile (ALU formats + MOP). */
+template <LLKMemDescriptor D, BroadcastType BCAST, bool EN_32BIT_DEST>
+inline void math_unary_bcast_init() {
+    math_alu_formats<EN_32BIT_DEST>(src_format(D.format, EN_32BIT_DEST), src_format(D.format, EN_32BIT_DEST));
+    _llk_math_eltwise_unary_broadcast_init_<BCAST, EN_32BIT_DEST, false /*unpack_to_dest*/>(D.shape);
+}
+
+/** @brief Copy the broadcast SrcB tile into Dest tile `dst_index`. */
+inline void math_unary_bcast(const std::uint32_t dst_index) { _llk_math_eltwise_unary_broadcast_(dst_index); }
 #endif
 
 #ifdef TRISC_PACK
