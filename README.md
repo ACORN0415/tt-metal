@@ -25,8 +25,8 @@
 | 4 | `b59310fc` | stem conv(3x3/s2, 적은 채널)를 호스트에서 space-to-depth 로 접기, DRAM 경로 가중치 접기 버그 수정 | `TT_CONV_HOST_STEM_FOLD=0` |
 | 5 | `d51ae17a` | 타일 concat: 폭이 16의 배수면 16x16 면(face) 단위 NoC 복사로 조립(untilize/retilize 제거) | `TT_CONCAT_FACE_PATH=0` |
 | 6 | `b1c3522c` | max_pool2d: 5x5 이상 창은 1xk 행 → kx1 열 두 번으로 분리 계산 | `TT_MAXPOOL_SEPARABLE=0` |
-| 7 | slice 면 복사 | 16 정렬 last-dim slice 를 concat 면 복사 프로그램으로 (C2f 채널 분할) | `TT_SLICE_FACE_PATH=0` |
-| 8 | conv DRAM 단일 slice 직행 | DRAM 입력 conv 가 한 번에 L1 에 들어가면 4D reshape 없이 바로 실행 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
+| 7 | `0b700825` | 16 정렬 last-dim slice 를 concat 면 복사 프로그램으로 (C2f 채널 분할) | `TT_SLICE_FACE_PATH=0` |
+| 8 | `f895b6ec` | DRAM 입력 conv 가 한 번에 L1 에 들어가면 4D reshape 없이 바로 실행 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
 
 ## 3. 결과 (시뮬레이터 클럭)
 
