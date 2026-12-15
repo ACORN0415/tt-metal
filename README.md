@@ -25,6 +25,8 @@
 | 4 | `b59310fc` | stem conv(3x3/s2, 적은 채널)를 호스트에서 space-to-depth 로 접기, DRAM 경로 가중치 접기 버그 수정 | `TT_CONV_HOST_STEM_FOLD=0` |
 | 5 | `d51ae17a` | 타일 concat: 폭이 16의 배수면 16x16 면(face) 단위 NoC 복사로 조립(untilize/retilize 제거) | `TT_CONCAT_FACE_PATH=0` |
 | 6 | `b1c3522c` | max_pool2d: 5x5 이상 창은 1xk 행 → kx1 열 두 번으로 분리 계산 | `TT_MAXPOOL_SEPARABLE=0` |
+| 7 | slice 면 복사 | 16 정렬 last-dim slice 를 concat 면 복사 프로그램으로 (C2f 채널 분할) | `TT_SLICE_FACE_PATH=0` |
+| 8 | conv DRAM 단일 slice 직행 | DRAM 입력 conv 가 한 번에 L1 에 들어가면 4D reshape 없이 바로 실행 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
 
 ## 3. 결과 (시뮬레이터 클럭)
 
@@ -35,6 +37,9 @@
 | stem conv 3→16 3x3/s2 @320, 20코어 | 591,527 | 165,888 | 3.57 |
 | concat 80x80 [16,16,16], 20코어 | 51,972 | 6,920 | 7.5 (비트 동일) |
 | SPPF maxpool @640 (5x5 세 번) | 349,443 | 112,897 | 3.1 (비트 동일) |
+| slice [1,1,6400,32] → [..,16:32] | 80,129 | 4,103 | 19.5 (비트 동일) |
+| 3x3 conv 80x80x16, DRAM 입력 | 14,613 | 7,445 | 1.96 |
+| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 45,481 | 2.99 |
 
 ## 4. 회귀 테스트 (ttsim, 모든 패치 적용)
 
@@ -42,9 +47,10 @@
    - 실패 2개는 2904채널 `test_conv_dram` 의 pytest 300초 시간 초과(시뮬레이터 속도 문제)이며, 원래 경로에서도 똑같이 실패합니다.
 2. pool 전체: 1,247 통과 / 1 실패(`test_rotate`, 컨테이너에 uid 사용자 없음 — 코드와 무관)
 3. concat 4개 파일: 692 통과
+4. 7·8번 추가 후: slice·concat·slice_write 1,667 통과 / 1 실패(`test_slice_write_nd` TILE rank 8 의 300초 시간 초과 — 시간 제한을 늘리면 켠 상태·끈 상태 모두 통과, 569초 대 571초), conv 458 통과 / 같은 2904채널 시간 초과 2개
 
 ## 5. 알려진 한계와 남은 일
 
 1. 모든 수치는 시뮬레이터 기준입니다. 실제 칩 검증이 필요합니다.
 2. `prepare_conv2d_weights.cpp` 의 `(dtype != BFP8) || (dtype != BFP4)` 는 항상 참인 원본 버그로, 아직 고치지 않았습니다.
-3. 진행 중: 16 정렬 last-dim slice 면 복사(C2f 채널 분할 80,129 → 4,103), DRAM 입력 conv 의 단일 slice 직행(4D reshape 제거). C2f 블록 전체 136,105 → 45,481.
+3. 다음 후보: 1x1 conv 의 SiLU 가 행렬곱과 따로 도는 것(972 클럭, 행렬곱의 70%), conv 사이 DRAM↔L1 샤딩 왕복(conv 하나당 약 2.2k), maxpool 의 halo 고정 비용.
