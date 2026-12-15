@@ -13,6 +13,24 @@
 #include "ckernel.h"
 #endif
 
+template <typename T>
+inline void fill_whole_face(T* face_ptr, T fill_value) {
+    using namespace tt::constants;
+    if constexpr (sizeof(T) == 2) {
+        const uint32_t v = static_cast<uint32_t>(fill_value) | (static_cast<uint32_t>(fill_value) << 16);
+        auto* w = reinterpret_cast<uint32_t*>(face_ptr);
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < FACE_HW / 2; ++i) {
+            w[i] = v;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < FACE_HW; ++i) {
+            face_ptr[i] = fill_value;
+        }
+    }
+}
+
 /**
  * @brief Pads a face within a tile.
  *
@@ -83,7 +101,12 @@ void fill_pad_face(T* tile_ptr, T fill_value) {
                                         ? 0
                                         : face_w_offset + FACE_WIDTH - num_elements_unpadded_w;
 
-    if constexpr (face_pad_w > 0) {
+    if constexpr (face_pad_w == FACE_WIDTH) {
+        // Whole face is padding (e.g. K = 48: the right half of the last K tile).  Fill it with 32-bit stores:
+        // a face is contiguous, and 16-bit elements pack two per word.  ttsim, 20 cores, matmul [6400,48]x[48,32]
+        // bf16: the per-element loop made it ~5x slower than K = 64.
+        fill_whole_face<T>(face_ptr, fill_value);
+    } else if constexpr (face_pad_w > 0) {
         for (uint32_t row = 0; row < FACE_HEIGHT; ++row) {
             auto row_ptr = face_ptr + row * FACE_WIDTH;
 #pragma GCC unroll 32
@@ -100,7 +123,11 @@ void fill_pad_face(T* tile_ptr, T fill_value) {
                                         ? 0
                                         : face_h_offset + FACE_HEIGHT - num_elements_unpadded_h;
 
-    if constexpr (face_pad_h > 0) {
+    if constexpr (face_pad_w == FACE_WIDTH) {
+        // already filled above
+    } else if constexpr (face_pad_h == FACE_HEIGHT) {
+        fill_whole_face<T>(face_ptr, fill_value);
+    } else if constexpr (face_pad_h > 0) {
         for (uint32_t row = FACE_HEIGHT - face_pad_h; row < FACE_HEIGHT; ++row) {
             auto row_ptr = face_ptr + row * FACE_WIDTH;
 #pragma GCC unroll 32

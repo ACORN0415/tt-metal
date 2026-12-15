@@ -327,7 +327,29 @@ void kernel_main() {
                         for (uint32_t h = 0; h < in0_block_h; ++h) {
                             uint32_t in0_tensor_tile_id = in0_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in0_block_w; ++w) {
-                                if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
+                                // bf16 last K tile whose right half (faces 1 and 3) is padding (K % 32 == 16):
+                                // NoC-read only the data faces 0 and 2 and NoC-copy faces 1 and 3 from the core's
+                                // 512-byte zero region, instead of reading the whole tile, waiting for it and zeroing
+                                // 256 elements per face with CPU stores.  ttsim, 20 cores, [6400,48]x[48,32]: see notes.
+                                constexpr bool zero_half_faces = in0_last_ktile_w == 16 && in0_last_ktile_h == 0 &&
+                                                                 get_dataformat(dfb_id_in0) == DataFormat::Float16_b &&
+                                                                 in0_single_tile_size_bytes == 4 * MEM_ZEROS_SIZE;
+                                const bool last_ktile = (block == num_blocks_inner_dim - 1) && (w == in0_block_w - 1);
+                                if (zero_half_faces && last_ktile) {
+                                    const uint32_t dst = dfb_in0.get_write_ptr() + in0_write_offset;
+                                    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+                                    for (uint32_t f = 0; f < 4; f += 2) {
+                                        if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
+                                            noc.async_read(
+                                                s0,
+                                                CoreLocalMem<uint8_t>(dst + f * MEM_ZEROS_SIZE),
+                                                MEM_ZEROS_SIZE,
+                                                {.page_id = in0_tensor_tile_id, .offset_bytes = f * MEM_ZEROS_SIZE},
+                                                {});
+                                        }
+                                        noc_async_read(zeros, dst + (f + 1) * MEM_ZEROS_SIZE, MEM_ZEROS_SIZE);
+                                    }
+                                } else if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
                                     noc.async_read(
                                         s0,
                                         dfb_in0,
@@ -337,7 +359,7 @@ void kernel_main() {
                                 }
 
                                 // Zero out padded regions for the very last tile
-                                if constexpr (in0_last_ktile_w > 0) {
+                                if constexpr (in0_last_ktile_w > 0 && !zero_half_faces) {
                                     if ((block == num_blocks_inner_dim - 1) && (w == in0_block_w - 1)) {
                                         noc.async_read_barrier();
                                         constexpr DataFormat in0_data_format = get_dataformat(dfb_id_in0);
