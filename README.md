@@ -27,6 +27,7 @@
 | 6 | `b1c3522c` | max_pool2d: 5x5 이상 창은 1xk 행 → kx1 열 두 번으로 분리 계산 | `TT_MAXPOOL_SEPARABLE=0` |
 | 7 | `0b700825` | 16 정렬 last-dim slice 를 concat 면 복사 프로그램으로 (C2f 채널 분할) | `TT_SLICE_FACE_PATH=0` |
 | 8 | `f895b6ec` | DRAM 입력 conv 가 한 번에 L1 에 들어가면 4D reshape 없이 바로 실행 | `TT_CONV_DRAM_SINGLE_SLICE_DIRECT=0` |
+| 9 | `d6ff4136` | 1x1 conv: interleaved 행렬곱에 활성화(SiLU) 합치기, 이미 타일인 입력은 샤딩하지 않음 | `TT_CONV_MM_FUSE_ACT=0`, `TT_CONV_MM_TILED_INTERLEAVED=0` |
 
 ## 3. 결과 (시뮬레이터 클럭)
 
@@ -39,7 +40,10 @@
 | SPPF maxpool @640 (5x5 세 번) | 349,443 | 112,897 | 3.1 (비트 동일) |
 | slice [1,1,6400,32] → [..,16:32] | 80,129 | 4,103 | 19.5 (비트 동일) |
 | 3x3 conv 80x80x16, DRAM 입력 | 14,613 | 7,445 | 1.96 |
-| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 45,481 | 2.99 |
+| **YOLOv8n C2f 블록 @80 전체** | 136,105 | 44,032 | 3.09 |
+| 1x1 conv 6개 (타일 입력 + SiLU), 20코어 | 21,501 | 13,822 | 1.56 (비트 동일) |
+| 같은 것, 120코어 | 15,868 | 8,248 | 1.92 (비트 동일) |
+| YOLOv8n SPPF 블록 @10, 20코어 | 38,655 | 34,559 | 1.12 |
 
 ## 4. 회귀 테스트 (ttsim, 모든 패치 적용)
 
@@ -48,9 +52,10 @@
 2. pool 전체: 1,247 통과 / 1 실패(`test_rotate`, 컨테이너에 uid 사용자 없음 — 코드와 무관)
 3. concat 4개 파일: 692 통과
 4. 7·8번 추가 후: slice·concat·slice_write 1,667 통과 / 1 실패(`test_slice_write_nd` TILE rank 8 의 300초 시간 초과 — 시간 제한을 늘리면 켠 상태·끈 상태 모두 통과, 569초 대 571초), conv 458 통과 / 같은 2904채널 시간 초과 2개
+5. 9번 추가 후: conv 458 통과 / 같은 2904채널 시간 초과 2개
 
 ## 5. 알려진 한계와 남은 일
 
 1. 모든 수치는 시뮬레이터 기준입니다. 실제 칩 검증이 필요합니다.
 2. `prepare_conv2d_weights.cpp` 의 `(dtype != BFP8) || (dtype != BFP4)` 는 항상 참인 원본 버그로, 아직 고치지 않았습니다.
-3. 다음 후보: 1x1 conv 의 SiLU 가 행렬곱과 따로 도는 것(972 클럭, 행렬곱의 70%), conv 사이 DRAM↔L1 샤딩 왕복(conv 하나당 약 2.2k), maxpool 의 halo 고정 비용.
+3. 다음 후보: K 가 32 의 배수가 아닌 행렬곱(예: K=48 은 K=64 보다 5배 느림 — 패딩을 원소 단위로 0 채움), conv 사이 DRAM↔L1 샤딩 왕복(conv 하나당 약 2.2k), maxpool 의 halo 고정 비용.
