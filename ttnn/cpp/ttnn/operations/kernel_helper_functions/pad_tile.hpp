@@ -106,6 +106,18 @@ void fill_pad_face(T* tile_ptr, T fill_value) {
         // a face is contiguous, and 16-bit elements pack two per word.  ttsim, 20 cores, matmul [6400,48]x[48,32]
         // bf16: the per-element loop made it ~5x slower than K = 64.
         fill_whole_face<T>(face_ptr, fill_value);
+    } else if constexpr (face_pad_w > 0 && sizeof(T) == 2 && face_pad_w % 2 == 0) {
+        // Partial width, 16-bit elements, even start column: two elements per 32-bit store (K = 40: 4 stores per
+        // row instead of 8).
+        const uint32_t v = static_cast<uint32_t>(fill_value) | (static_cast<uint32_t>(fill_value) << 16);
+        constexpr uint32_t first_word = (FACE_WIDTH - face_pad_w) / 2;
+        auto* w = reinterpret_cast<uint32_t*>(face_ptr);
+        for (uint32_t row = 0; row < FACE_HEIGHT; ++row) {
+#pragma GCC unroll 8
+            for (uint32_t i = first_word; i < FACE_WIDTH / 2; ++i) {
+                w[row * (FACE_WIDTH / 2) + i] = v;
+            }
+        }
     } else if constexpr (face_pad_w > 0) {
         for (uint32_t row = 0; row < FACE_HEIGHT; ++row) {
             auto row_ptr = face_ptr + row * FACE_WIDTH;

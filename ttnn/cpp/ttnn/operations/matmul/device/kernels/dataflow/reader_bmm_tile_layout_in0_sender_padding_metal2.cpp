@@ -327,11 +327,11 @@ void kernel_main() {
                         for (uint32_t h = 0; h < in0_block_h; ++h) {
                             uint32_t in0_tensor_tile_id = in0_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in0_block_w; ++w) {
-                                // bf16 last K tile whose right half (faces 1 and 3) is padding (K % 32 == 16):
+                                // bf16 last K tile whose right half (faces 1 and 3) is padding (0 < K % 32 <= 16):
                                 // NoC-read only the data faces 0 and 2 and NoC-copy faces 1 and 3 from the core's
                                 // 512-byte zero region, instead of reading the whole tile, waiting for it and zeroing
                                 // 256 elements per face with CPU stores.  ttsim, 20 cores, [6400,48]x[48,32]: see notes.
-                                constexpr bool zero_half_faces = in0_last_ktile_w == 16 && in0_last_ktile_h == 0 &&
+                                constexpr bool zero_half_faces = in0_last_ktile_w > 0 && in0_last_ktile_w <= 16 && in0_last_ktile_h == 0 &&
                                                                  get_dataformat(dfb_id_in0) == DataFormat::Float16_b &&
                                                                  in0_single_tile_size_bytes == 4 * MEM_ZEROS_SIZE;
                                 const bool last_ktile = (block == num_blocks_inner_dim - 1) && (w == in0_block_w - 1);
@@ -348,6 +348,13 @@ void kernel_main() {
                                                 {});
                                         }
                                         noc_async_read(zeros, dst + (f + 1) * MEM_ZEROS_SIZE, MEM_ZEROS_SIZE);
+                                    }
+                                    if constexpr (in0_last_ktile_w < 16) {
+                                        // K % 32 < 16: faces 0 and 2 also hold padding columns.
+                                        noc.async_read_barrier();
+                                        auto* t = reinterpret_cast<uint16_t*>(dst);
+                                        fill_pad_face<uint16_t, in0_last_ktile_w, 32, 2, 2, 0, 0>(t, 0);
+                                        fill_pad_face<uint16_t, in0_last_ktile_w, 32, 2, 2, 1, 0>(t, 0);
                                     }
                                 } else if (bh < num_blocks_h_dim - 1 || h < last_block_h) {
                                     noc.async_read(
