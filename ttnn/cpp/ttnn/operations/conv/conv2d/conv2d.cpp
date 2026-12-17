@@ -442,6 +442,9 @@ class Conv2dSliceAttr : public ttnn::operations::op_slicing::OpSliceAttr {
     MeshDevice* device;
 
 public:
+    // false: skip the halo-output ttnn::move in run_L1_op (set by conv2d_DRAM only when L1 has ample headroom).
+    bool reallocate_halo_output = true;
+
     Conv2dSliceAttr(
         uint32_t batch_size,
         IOShape input_shape,
@@ -709,7 +712,7 @@ public:
         auto conv_config_l1 = conv_config;
 
         conv_config_l1.deallocate_activation = true;
-        conv_config_l1.reallocate_halo_output = true;
+        conv_config_l1.reallocate_halo_output = reallocate_halo_output;
 
         // Force Conv2d_L1 to always output tiled layout to reduce CB Memory usage.
         conv_config_l1.output_layout = Layout::TILE;
@@ -922,6 +925,16 @@ Result conv2d_DRAM(
                 dram_output_tensor.layout(),
                 device);
             direct_single_slice = cfg.num_slices == 1;
+            // The halo-output move only defragments L1: the freed sharded input leaves a hole above the halo
+            // output, which would shrink the space left for circular buffers.  With at least twice the estimated
+            // L1 usage free, the hole cannot matter; skip the move.  ttsim, 20 cores, 80x80x16 3x3 conv: the move
+            // is ~720 clocks of a ~7.4k conv.  TT_CONV_DRAM_HALO_MOVE=1 keeps it.
+            const char* move_env = std::getenv("TT_CONV_DRAM_HALO_MOVE");
+            if (direct_single_slice && (move_env == nullptr || std::string_view(move_env) != "1")) {
+                const uint32_t usage = slice_attr.get_L1_usage({0, 0}, {output_height, output_width}, cfg);
+                const auto free_l1 = device->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_free_bytes;
+                slice_attr.reallocate_halo_output = !(free_l1 >= 2ull * usage);
+            }
         }
     }
     if (direct_single_slice) {
